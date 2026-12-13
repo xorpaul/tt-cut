@@ -1,0 +1,12 @@
+{
+  "top": "Max Mustermann",
+  "bottom": "John Doe",
+  "top_color": "#41ee15",
+  "bottom_color": "#2e22d3",
+  "first_server": "top",
+  "best_of": 5,
+  "sets": [
+    "TTBTB BTTTB TBTTT T",
+    "BBTBT BBTBB TTBTB BB"
+  ]
+}

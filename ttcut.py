@@ -1,0 +1,1384 @@
+#!/usr/bin/env python3
+"""ttcut: cut table tennis videos down to the active rallies.
+
+Pipeline (see projektkonzept_tischtennis_auto_cut.md):
+  analyze   decode only the keyframes (every 0.5 s on the Canon R5 C), run a
+            YOLO pose model, decide per keyframe whether a rally is going on
+  segments  smooth the per-frame decisions into rally segments
+  cut       cut the segments with ffmpeg stream copy and concatenate them
+  preview   draw the zone polygons on a frame to tune zones.json
+  label     write a proposal of the true rallies to correct by hand
+  eval      compare the detected rallies with hand-made labels
+  from-edit labels for eval from a video you cut by hand
+  run       analyze + segments + cut for one or more input files
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from dataclasses import dataclass, asdict
+from datetime import datetime
+from pathlib import Path
+
+# COCO keypoint indices used by YOLO pose models
+L_HIP, R_HIP, L_KNEE, R_KNEE, L_ANKLE, R_ANKLE = 11, 12, 13, 14, 15, 16
+
+ANALYSIS_WIDTH = 960
+EVENT_PREFIX = "@TTCUT "
+
+
+# --------------------------------------------------------------------------
+# progress and debug logs
+# --------------------------------------------------------------------------
+
+class _Tee:
+    """Copies everything written to stdout/stderr into the human debug log
+    (progress lines ending in \r are left out)."""
+
+    def __init__(self, stream, rep: "Reporter"):
+        self.stream, self.rep = stream, rep
+
+    def write(self, text):
+        self.stream.write(text)
+        self.rep.human_text(text)
+        return len(text)
+
+    def flush(self):
+        self.stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+class Reporter:
+    """Structured events for the GUI (--events: one '@TTCUT {json}' line per
+    event on stdout) and two debug logs next to the output:
+    <name>.debug.log (for humans: the console output with timestamps) and
+    <name>.debug.jsonl (for tools/AI: one JSON object per line)."""
+
+    def __init__(self):
+        self.gui = False
+        self.jsonl = None
+        self.human = None
+        self.t0 = time.time()
+        self.lock = threading.Lock()
+        self._partial = ""
+
+    def open(self, base: Path | None, gui: bool) -> None:
+        self.gui = gui
+        if base is not None:
+            self.jsonl = open(f"{base}.debug.jsonl", "w", encoding="utf-8")
+            self.human = open(f"{base}.debug.log", "w", encoding="utf-8")
+            sys.stdout = _Tee(sys.stdout, self)
+            sys.stderr = _Tee(sys.stderr, self)
+
+    def human_text(self, text: str) -> None:
+        if not self.human:
+            return
+        with self.lock:
+            buf = self._partial + text
+            *lines, self._partial = buf.split("\n")
+            for line in lines:
+                line = line.rsplit("\r", 1)[-1]      # keep only the final state of a progress line
+                if line.startswith(EVENT_PREFIX):
+                    continue
+                self.human.write(f"[{self.elapsed()}] {line}\n")
+            self.human.flush()
+
+    def elapsed(self) -> str:
+        t = int(time.time() - self.t0)
+        return f"{t // 3600:d}:{t // 60 % 60:02d}:{t % 60:02d}"
+
+    def event(self, kind: str, _gui: bool = True, **data) -> None:
+        rec = {"ts": datetime.now().isoformat(timespec="milliseconds"),
+               "elapsed_s": round(time.time() - self.t0, 3), "event": kind, **data}
+        line = json.dumps(rec, ensure_ascii=False, default=str)
+        with self.lock:
+            if self.jsonl:
+                self.jsonl.write(line + "\n")
+                self.jsonl.flush()
+        if self.gui and _gui:
+            out = sys.stdout.stream if isinstance(sys.stdout, _Tee) else sys.stdout
+            out.write(EVENT_PREFIX + line + "\n")
+            out.flush()
+
+    def close(self) -> None:
+        for f in (self.jsonl, self.human):
+            if f:
+                f.close()
+        self.jsonl = self.human = None
+
+
+REP = Reporter()
+
+
+def fmt_eta(sec: float | None) -> str:
+    if sec is None or sec != sec or sec < 0:
+        return "?"
+    sec = int(sec)
+    return f"{sec // 3600}:{sec // 60 % 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
+
+
+def environment_info() -> dict:
+    info = {"python": sys.version.split()[0], "platform": platform.platform(), "cwd": os.getcwd(),
+            "argv": sys.argv}
+    for mod in ("ultralytics", "torch", "cv2", "numpy", "PIL"):
+        try:
+            m = __import__(mod)
+            info[mod] = getattr(m, "__version__", "?")
+        except Exception:  # noqa: BLE001
+            info[mod] = None
+    try:
+        import torch
+        info["cuda"] = torch.cuda.is_available() and torch.cuda.get_device_name(0)
+    except Exception:  # noqa: BLE001
+        info["cuda"] = None
+    try:
+        info["ffmpeg"] = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout.split("\n")[0]
+    except OSError:
+        info["ffmpeg"] = None
+    return info
+
+
+def run_ffmpeg(cmd: list[str], **kw) -> None:
+    """Run ffmpeg, put its error output into the logs and fail with it."""
+    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", **kw)
+    if r.stderr.strip():
+        print(r.stderr.rstrip(), file=sys.stderr)
+    if r.returncode:
+        REP.event("ffmpeg_error", cmd=cmd, returncode=r.returncode, stderr=r.stderr[-4000:])
+        raise subprocess.CalledProcessError(r.returncode, cmd, stderr=r.stderr)
+
+
+class Progress:
+    """Analysis progress over all videos to analyse: keyframes done, rate, ETA."""
+
+    def __init__(self, total_frames: int, n_videos: int):
+        self.total = max(1, total_frames)
+        self.done = 0
+        self.n_videos = n_videos
+        self.t0 = None      # set at the first frame: model loading does not count
+
+    def tick(self) -> None:
+        self.done += 1
+        if self.t0 is None:
+            self.t0, self.first = time.time(), self.done
+
+    def rate(self) -> float:
+        if self.t0 is None:
+            return 0.0
+        dt = time.time() - self.t0
+        return (self.done - self.first) / dt if dt > 0 else 0.0
+
+    def eta(self) -> float | None:
+        r = self.rate()
+        return (self.total - self.done) / r if r > 0 else None
+
+
+class LiveScore:
+    """Live set/rally count during the analysis, and the score when the
+    match file gives who won each rally."""
+
+    def __init__(self, p: "Params", match=None, expected: list | None = None):
+        self.p = p
+        self.states = None
+        self.expected = expected or []
+        if match is not None and match.sets:
+            from scoreboard import score_sets
+            self.states, _ = score_sets(match)
+
+    def status(self, rows: list[dict], set_offset: int) -> dict:
+        phases = rally_phases(rows, self.p) if rows else []
+        sets = split_sets(phases, self.p.set_gap) if phases else [[]]
+        idx = set_offset + len(sets) - 1          # 0-based over all videos
+        rallies = len(sets[-1])
+        out = {"set": idx + 1, "rallies": rallies, "rallies_video": len(phases),
+               "sets_in_video": [len(st) for st in sets]}
+        if idx < len(self.expected):
+            a, b = self.expected[idx]
+            out["expected"] = f"{a}:{b}"
+            out["expected_points"] = a + b
+        if self.states and idx < len(self.states):
+            st = self.states[idx][min(rallies, len(self.states[idx]) - 1)]
+            out["score"] = f"{st.top_points}:{st.bottom_points}"
+            out["games"] = f"{st.top_games}:{st.bottom_games}"
+            out["server"] = st.server
+        return out
+
+
+# --------------------------------------------------------------------------
+# ffmpeg helpers
+# --------------------------------------------------------------------------
+
+def probe_video(path: Path) -> tuple[int, int, float]:
+    """Return width, height and duration in seconds."""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height:format=duration",
+         "-of", "json", str(path)],
+        check=True, capture_output=True, text=True).stdout
+    info = json.loads(out)
+    st = info["streams"][0]
+    return int(st["width"]), int(st["height"]), float(info["format"]["duration"])
+
+
+def keyframe_times(path: Path) -> list[float]:
+    """Presentation times of all video keyframes, read from the packet index
+    (no decoding, takes a few seconds even for long files)."""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", str(path)],
+        check=True, capture_output=True, text=True).stdout
+    times = []
+    for line in out.splitlines():
+        parts = line.split(",")
+        if len(parts) >= 2 and "K" in parts[1] and parts[0] not in ("", "N/A"):
+            times.append(float(parts[0]))
+    return sorted(times)
+
+
+def resolve_device(device: str) -> str:
+    """'auto' picks the first CUDA GPU when torch sees one, else the CPU."""
+    if device != "auto":
+        return device
+    try:
+        import torch
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    except ImportError:
+        return "cpu"
+
+
+def hwaccel_args(hwaccel: str) -> list[str]:
+    """ffmpeg input options for hardware decoding ('none', 'cuda', 'auto', ...).
+    Decoded frames are copied back to system memory, so the CPU filter chain
+    stays the same."""
+    return [] if hwaccel in ("", "none") else ["-hwaccel", hwaccel]
+
+
+def iter_keyframes(path: Path, width: int, hwaccel: str = "none"):
+    """Yield (index, BGR frame) for every keyframe, scaled to `width`.
+
+    Only the I-frames are decoded (-skip_frame nokey), which is several times
+    faster than decoding the full 4K/60p stream.
+    """
+    import numpy as np
+
+    src_w, src_h, _ = probe_video(path)
+    height = round(src_h * width / src_w / 2) * 2
+    cmd = ["ffmpeg", "-v", "error", *hwaccel_args(hwaccel), "-skip_frame", "nokey", "-i", str(path),
+           "-map", "0:v:0", "-vf", f"scale={width}:{height}", "-fps_mode", "passthrough",
+           "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+    size = width * height * 3
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    try:
+        i = 0
+        while True:
+            buf = proc.stdout.read(size)
+            if len(buf) < size:
+                break
+            yield i, np.frombuffer(buf, np.uint8).reshape(height, width, 3)
+            i += 1
+    finally:
+        proc.stdout.close()
+        proc.wait()
+
+
+# --------------------------------------------------------------------------
+# zones and pose logic
+# --------------------------------------------------------------------------
+
+def load_zones(path: Path) -> dict:
+    """zones.json: polygons in normalized image coordinates (0..1)."""
+    cfg = json.loads(path.read_text())
+    if len(cfg.get("sides", {})) < 2:
+        sys.exit(f"{path}: need at least two sides under 'sides'")
+    return cfg
+
+
+def point_in_polygon(x: float, y: float, poly: list[list[float]]) -> bool:
+    inside = False
+    j = len(poly) - 1
+    for i in range(len(poly)):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / (yj - yi) + xi:
+            inside = not inside
+        j = i
+    return inside
+
+
+def angle(a, b, c) -> float:
+    """Angle at b in degrees between the segments b-a and b-c."""
+    v1 = (a[0] - b[0], a[1] - b[1])
+    v2 = (c[0] - b[0], c[1] - b[1])
+    n = math.hypot(*v1) * math.hypot(*v2)
+    if n == 0:
+        return 180.0
+    cos = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / n))
+    return math.degrees(math.acos(cos))
+
+
+@dataclass
+class Person:
+    foot_x: float      # normalized
+    foot_y: float
+    knee_angle: float  # smallest visible hip-knee-ankle angle, 180 = straight
+    crouch: bool
+    conf: float
+
+
+def person_from_pose(box, kpts, kconf, img_w, img_h, cfg) -> Person:
+    """box: x1,y1,x2,y2 in pixels; kpts: 17x2 pixels; kconf: 17 confidences."""
+    kmin = cfg.get("keypoint_conf", 0.4)
+    ankles = [kpts[i] for i in (L_ANKLE, R_ANKLE) if kconf[i] >= kmin]
+    if ankles:
+        fx = sum(p[0] for p in ankles) / len(ankles)
+        fy = max(p[1] for p in ankles)
+    else:  # feet outside the frame or hidden: bottom centre of the box
+        fx, fy = (box[0] + box[2]) / 2, box[3]
+    angles = []
+    for hip, knee, ankle in ((L_HIP, L_KNEE, L_ANKLE), (R_HIP, R_KNEE, R_ANKLE)):
+        if min(kconf[hip], kconf[knee], kconf[ankle]) >= kmin:
+            angles.append(angle(kpts[hip], kpts[knee], kpts[ankle]))
+    knee = min(angles) if angles else 180.0
+    return Person(fx / img_w, fy / img_h, knee, knee <= cfg.get("crouch_knee_angle", 155), 0.0)
+
+
+def judge_frame(persons: list[Person], cfg: dict) -> tuple[bool, dict]:
+    """A rally is on when every side has at least `min_ready_per_side` players
+    in its zone, and at least one of them in ready stance (crouched)."""
+    need = cfg.get("min_ready_per_side", 1)
+    detail = {}
+    active = True
+    for name, poly in cfg["sides"].items():
+        inside = [p for p in persons if point_in_polygon(p.foot_x, p.foot_y, poly)]
+        ready = [p for p in inside if p.crouch]
+        detail[f"{name}_in"] = len(inside)
+        detail[f"{name}_ready"] = len(ready)
+        if len(inside) < need or not ready:
+            active = False
+    return active, detail
+
+
+# --------------------------------------------------------------------------
+# analyze
+# --------------------------------------------------------------------------
+
+def analyze(video: Path, zones: dict, model_name: str, out_csv: Path, width: int,
+            device: str = "auto", hwaccel: str = "none", progress: Progress | None = None,
+            live: LiveScore | None = None, set_offset: int = 0, video_no: int = 1,
+            times: list[float] | None = None) -> list[dict]:
+    from ultralytics import YOLO
+
+    device = resolve_device(device)
+    half = device.startswith("cuda")
+    print(f"{video.name}: model on {device}{' (fp16)' if half else ''}, decoding with hwaccel={hwaccel}",
+          file=sys.stderr)
+    model = YOLO(model_name)
+    times = times if times is not None else keyframe_times(video)
+    progress = progress or Progress(len(times), 1)
+    REP.event("analyze_start", video=str(video), video_no=video_no, keyframes=len(times), device=device,
+              fp16=half, hwaccel=hwaccel, model=model_name, width=width, zones=zones)
+    rows = []
+    t_start = None
+    last = 0.0
+    for i, frame in iter_keyframes(video, width, hwaccel):
+        if i >= len(times):
+            break
+        h, w = frame.shape[:2]
+        res = model.predict(frame, classes=[0], conf=zones.get("person_conf", 0.35),
+                            device=device, quantize=16 if half else None, verbose=False)[0]
+        persons = []
+        if res.keypoints is not None and len(res.boxes):
+            boxes = res.boxes.xyxy.cpu().numpy()
+            kp = res.keypoints.xy.cpu().numpy()
+            kc = res.keypoints.conf.cpu().numpy() if res.keypoints.conf is not None else None
+            for b, k, c, bc in zip(boxes, kp, kc if kc is not None else [[1.0] * 17] * len(boxes),
+                                   res.boxes.conf.cpu().numpy()):
+                p = person_from_pose(b, k, c, w, h, zones)
+                p.conf = float(bc)
+                persons.append(p)
+        active, detail = judge_frame(persons, zones)
+        row = {"t": round(times[i], 3), "active": int(active), "persons": len(persons), **detail}
+        rows.append(row)
+        progress.tick()
+        if REP.jsonl:
+            REP.event("frame", False, video_no=video_no, i=i, **row,
+                      people=[{"foot": [round(pp.foot_x, 3), round(pp.foot_y, 3)], "knee": round(pp.knee_angle),
+                               "crouch": pp.crouch, "conf": round(pp.conf, 2)} for pp in persons])
+        now = time.time()
+        if t_start is None:
+            t_start = now
+        if now - last >= 0.5 or i == len(times) - 1:
+            last = now
+            dt = now - t_start
+            fps = i / dt if dt > 0 else 0.0
+            info = {"video": video.name, "video_no": video_no, "videos": progress.n_videos,
+                    "frame": i + 1, "frames": len(times), "t": times[i], "duration": times[-1],
+                    "fps": round(fps, 2), "realtime": round(times[i] / dt, 2) if dt > 0 else 0,
+                    "done": progress.done, "total": progress.total,
+                    "eta_s": progress.eta(), "active": int(active)}
+            if live:
+                info.update(live.status(rows, set_offset))
+            REP.event("progress", phase="analyze", **info)
+            sc = f"  Satz {info['set']} Ballwechsel {info['rallies']}" if live else ""
+            sc += f" ({info['score']})" if live and "score" in info else ""
+            print(f"\r{video.name}: {i + 1}/{len(times)} keyframes  {fps:5.1f} fps  "
+                  f"{info['realtime']:.1f}x  ETA {fmt_eta(info['eta_s'])}{sc}   ", end="", file=sys.stderr)
+    print(file=sys.stderr)
+    REP.event("analyze_end", video=str(video), video_no=video_no, frames=len(rows),
+              seconds=round(time.time() - (t_start or time.time()), 1))
+    with out_csv.open("w", newline="") as f:
+        wr = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        wr.writeheader()
+        wr.writerows(rows)
+    return rows
+
+
+def read_csv(path: Path) -> list[dict]:
+    with path.open() as f:
+        return [{"t": float(r["t"]), "active": int(r["active"])} for r in csv.DictReader(f)]
+
+
+# --------------------------------------------------------------------------
+# segments (state machine / smoothing)
+# --------------------------------------------------------------------------
+
+@dataclass
+class Params:
+    step: float = 0.5        # spacing of the analysed keyframes
+    max_gap: float = 2.5     # merge active phases closer than this
+    min_len: float = 1.5     # drop phases shorter than this (false alarm)
+    pre: float = 0.5         # padding before a rally (measured against a hand-made edit)
+    post: float = 2.0        # padding after a rally: the hand-made edit lets rallies end later
+    set_gap: float = 40.0    # a pause longer than this starts a new set
+    min_set_rallies: int = 11  # a complete set has at least 11 points
+
+
+def rally_phases(rows: list[dict], p: Params) -> list[tuple[float, float]]:
+    """Detected rallies without padding: merged and filtered active phases."""
+    raw = []
+    start = None
+    for r in rows:
+        if r["active"] and start is None:
+            start = r["t"]
+        elif not r["active"] and start is not None:
+            raw.append([start, r["t"]])
+            start = None
+    if start is not None:
+        raw.append([start, rows[-1]["t"] + p.step])
+
+    merged = []
+    for s, e in raw:
+        if merged and s - merged[-1][1] < p.max_gap:
+            merged[-1][1] = e
+        else:
+            merged.append([s, e])
+    return [(s, e) for s, e in merged if e - s >= p.min_len]
+
+
+def build_segments(rows: list[dict], keyframes: list[float], duration: float, p: Params,
+                   phases: list[tuple[float, float]] | None = None) -> list[tuple[float, float]]:
+    """Rallies with padding, snapped to keyframes; these are cut."""
+    out = []
+    for s, e in (rally_phases(rows, p) if phases is None else phases):
+        s = snap_down(max(0.0, s - p.pre), keyframes)
+        e = snap_up(min(duration, e + p.post), keyframes, duration)
+        if out and s <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return [(s, e) for s, e in out]
+
+
+def split_sets(segs: list[tuple[float, float]], set_gap: float) -> list[list[tuple[float, float]]]:
+    """Group segments into sets: a pause longer than set_gap starts a new one."""
+    sets: list[list[tuple[float, float]]] = []
+    for seg in segs:
+        if not sets or seg[0] - sets[-1][-1][1] > set_gap:
+            sets.append([])
+        sets[-1].append(seg)
+    return sets
+
+
+def snap_down(t: float, keyframes: list[float]) -> float:
+    cand = [k for k in keyframes if k <= t + 1e-6]
+    return cand[-1] if cand else 0.0
+
+
+def snap_up(t: float, keyframes: list[float], duration: float) -> float:
+    cand = [k for k in keyframes if k >= t - 1e-6]
+    return cand[0] if cand else duration
+
+
+# --------------------------------------------------------------------------
+# cut
+# --------------------------------------------------------------------------
+
+def media_duration(path: Path) -> float:
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                          "-of", "csv=p=0", str(path)], check=True, capture_output=True, text=True).stdout
+    return float(out.strip())
+
+
+def chapter_metadata(chapters: list[tuple[str, float, float]]) -> str:
+    """ffmetadata text with one chapter per (title, start, end) in seconds."""
+    lines = [";FFMETADATA1"]
+    for title, s, e in chapters:
+        lines += ["[CHAPTER]", "TIMEBASE=1/1000", f"START={round(s * 1000)}", f"END={round(e * 1000)}",
+                  "title=" + title.replace("=", "\\=").replace(";", "\\;").replace("#", "\\#")]
+    return "\n".join(lines) + "\n"
+
+
+@dataclass
+class SetPlan:
+    video: Path
+    segments: list[tuple[float, float]]   # padded, keyframe-snapped: what is cut
+    rallies: list[tuple[float, float]]    # detected rallies without padding
+
+
+@dataclass
+class Clip:
+    video: Path
+    start: float        # in the source video
+    end: float
+    out_start: float    # in the joined output
+    out_end: float
+
+
+def plan_video(video: Path, csv_path: Path, p: Params) -> list[SetPlan]:
+    _, _, dur = probe_video(video)
+    rows = read_csv(csv_path)
+    rallies = rally_phases(rows, p)
+    segs = build_segments(rows, keyframe_times(video), dur, p, rallies)
+    plans = []
+    for st in split_sets(segs, p.set_gap):
+        inside = [r for r in rallies if st[0][0] <= r[0] < st[-1][1]]
+        plans.append(SetPlan(video, st, inside))
+    return plans
+
+
+def encoder_args(encoder: str) -> list[str]:
+    presets = {
+        "libx264": ["-preset", "veryfast", "-crf", "20"],
+        "libx265": ["-preset", "fast", "-crf", "22"],
+        "h264_nvenc": ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "21", "-b:v", "0"],
+        "hevc_nvenc": ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "23", "-b:v", "0"],
+    }
+    return ["-c:v", encoder, *presets.get(encoder, []), "-pix_fmt", "yuv420p"]
+
+
+def cut(plans: list[SetPlan], output: Path, keep_clips: bool, overlay=None, title: str | None = None) -> None:
+    """Cut the segments of all sets (numbered across all videos, each one a
+    chapter) and join them with stream copy. With overlay (a callable getting
+    the clip list, the joined file and the temp dir) the joined video is
+    re-encoded with the scoreboard burnt in."""
+    tmp = Path(tempfile.mkdtemp(prefix="ttcut-", dir=output.parent))
+    clips: list[Path] = []
+    clip_map: list[Clip] = []
+    chapters = []
+    pos = 0.0
+    try:
+        n_clips = sum(len(pl.segments) for pl in plans)
+        t_start = time.time()
+        for n, plan in enumerate(plans, 1):
+            set_start = pos
+            for s, e in plan.segments:
+                clip = tmp / f"{plan.video.stem}_{len(clips):04d}.mp4"
+                run_ffmpeg(["ffmpeg", "-v", "error", "-y", "-ss", f"{s:.3f}", "-to", f"{e:.3f}",
+                            "-i", str(plan.video), "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+                            "-avoid_negative_ts", "make_zero", "-write_tmcd", "0", str(clip)])
+                done = len(clips) + 1
+                dt = time.time() - t_start
+                REP.event("progress", phase="cut", done=done, total=n_clips, set=n, video=plan.video.name,
+                          eta_s=dt / done * (n_clips - done))
+                print(f"\rcutting clip {done}/{n_clips}", end="", file=sys.stderr)
+                clips.append(clip)
+                d = media_duration(clip)
+                clip_map.append(Clip(plan.video, s, e, pos, pos + d))
+                pos += d
+            if plan.segments:
+                chapters.append((f"Satz {n}", set_start, pos))
+        print(file=sys.stderr)
+        if not clips:
+            sys.exit("no rally segments found, nothing to cut")
+        lst = tmp / "list.txt"
+        lst.write_text("".join(f"file '{c.name}'\n" for c in clips))
+        meta = tmp / "chapters.txt"
+        meta.write_text(chapter_metadata(chapters), encoding="utf-8")
+        joined = tmp / "joined.mp4" if overlay else output.resolve()
+        REP.event("chapters", chapters=[{"title": t, "start": round(a, 3), "end": round(b, 3)}
+                                        for t, a, b in chapters])
+        run_ffmpeg(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
+                    "-f", "ffmetadata", "-i", meta.name, "-map", "0:v", "-map", "0:a?", "-map_chapters", "1",
+                    *(["-metadata", f"title={title}"] if title else []),
+                    "-c", "copy", "-movflags", "+faststart", str(joined)], cwd=tmp)
+        if overlay:
+            overlay(clip_map, joined, tmp)
+    finally:
+        if keep_clips:
+            print(f"clips kept in {tmp}", file=sys.stderr)
+        else:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+# scoreboard burn-in
+# --------------------------------------------------------------------------
+
+def to_output_time(clips: list[Clip], video: Path, t: float) -> float:
+    """Map a time in a source video to the joined output."""
+    best = None
+    for c in clips:
+        if c.video != video:
+            continue
+        if c.start <= t <= c.end:
+            return c.out_start + (t - c.start)
+        if c.start <= t:
+            best = c.out_end
+    return best if best is not None else 0.0
+
+
+def scoreboard_events(plans: list[SetPlan], match, clips: list[Clip]) -> list[tuple[float, object]]:
+    """(output time, score state) changes: 0:0 when a set starts, the new
+    score when a rally ends."""
+    from scoreboard import score_sets
+
+    if len(plans) != len(match.sets):
+        sys.exit(f"scoreboard: {len(plans)} set(s) detected but {len(match.sets)} given in the match file; "
+                 f"adjust --set-gap or the match file")
+    states, problems = score_sets(match)
+    for pr in problems:
+        print(f"scoreboard: WARNING {pr}", file=sys.stderr)
+    events = []
+    for n, (plan, seq, st) in enumerate(zip(plans, match.sets, states), 1):
+        if len(plan.rallies) != len(seq):
+            sys.exit(f"scoreboard: set {n} ({plan.video.name}): {len(plan.rallies)} rallies detected, "
+                     f"{len(seq)} points in the match file; check the detection with 'segments'/'eval' "
+                     f"or the points in the match file")
+        events.append((to_output_time(clips, plan.video, plan.segments[0][0]), st[0]))
+        for (_, end), state in zip(plan.rallies, st[1:]):
+            events.append((to_output_time(clips, plan.video, end), state))
+    events.sort(key=lambda e: e[0])
+    out = []
+    for t, state in events:
+        if out and out[-1][1] == state:
+            continue
+        out.append((t, state))
+    if out:
+        out[0] = (0.0, out[0][1])
+    return out
+
+
+def encode_with_progress(cmd: list[str], total: float, cwd: Path) -> None:
+    """Run an encoding ffmpeg with -progress pipe:1 and report percent, fps,
+    speed and ETA."""
+    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            errors="replace")
+    err: list[str] = []
+    t_err = threading.Thread(target=lambda: err.extend(proc.stderr), daemon=True)
+    t_err.start()
+    t_start = time.time()
+    cur: dict = {}
+    for line in proc.stdout:
+        k, _, val = line.strip().partition("=")
+        cur[k] = val
+        if k != "progress":
+            continue
+        try:
+            t = int(cur.get("out_time_us", "0")) / 1e6
+        except ValueError:
+            t = 0.0
+        speed = cur.get("speed", "").rstrip("x").strip()
+        speed_f = float(speed) if speed not in ("", "N/A") else 0.0
+        dt = time.time() - t_start
+        eta = (total - t) / (t / dt) if t > 0 and dt > 0 else None
+        fps = cur.get("fps", "0")
+        REP.event("progress", phase="encode", t=round(t, 2), duration=round(total, 2),
+                  fps=float(fps) if fps.replace(".", "", 1).isdigit() else 0.0, realtime=speed_f, eta_s=eta)
+        print(f"\rencoding {t:7.1f}/{total:.1f}s  {fps} fps  {speed_f:.2f}x  ETA {fmt_eta(eta)}   ",
+              end="", file=sys.stderr)
+    rc = proc.wait()
+    t_err.join(2)
+    print(file=sys.stderr)
+    if err:
+        print("".join(err).rstrip(), file=sys.stderr)
+    if rc:
+        REP.event("ffmpeg_error", cmd=cmd, returncode=rc, stderr="".join(err)[-4000:])
+        raise subprocess.CalledProcessError(rc, cmd)
+
+
+def burn_scoreboard(plans: list[SetPlan], match_file: Path, output: Path, encoder: str, hwaccel: str,
+                    width_ratio: float, position: str, font: str | None, font_bold: str | None,
+                    title: str | None = None):
+    """Returns the overlay callable for cut()."""
+    from scoreboard import Renderer, load_match
+
+    match = load_match(match_file)
+    if title:
+        match.title = title
+
+    def run(clips: list[Clip], joined: Path, tmp: Path) -> None:
+        vw, vh, total = probe_video(joined)
+        events = scoreboard_events(plans, match, clips)
+        r = Renderer(match, round(vw * width_ratio), font, font_bold)
+        cache: dict = {}
+        lines = []
+        for i, (t, state) in enumerate(events):
+            if state not in cache:
+                cache[state] = tmp / f"sb_{len(cache):04d}.png"
+                r.render(state, cache[state])
+            end = events[i + 1][0] if i + 1 < len(events) else total
+            lines.append(f"file '{cache[state].name}'\nduration {max(0.001, end - t):.3f}\n")
+        lines.append(f"file '{cache[events[-1][1]].name}'\n")   # concat demuxer: repeat the last one
+        (tmp / "scoreboard.txt").write_text("".join(lines))
+
+        sw, sh = r.size()
+        m = round(vw * 0.02)
+        x = m if position[1] == "l" else vw - sw - m
+        y = m if position[0] == "t" else vh - sh - m
+        print(f"burning in scoreboard ({len(events)} score changes) with {encoder}", file=sys.stderr)
+        REP.event("scoreboard", events=[{"t": round(t, 3), "score": f"{st.top_points}:{st.bottom_points}",
+                                         "games": f"{st.top_games}:{st.bottom_games}", "server": st.server,
+                                         "flag": st.flag} for t, st in events])
+        encode_with_progress(["ffmpeg", "-v", "error", "-nostats", "-progress", "pipe:1", "-y",
+                              *hwaccel_args(hwaccel), "-i", joined.name,
+                              "-f", "concat", "-safe", "0", "-i", "scoreboard.txt",
+                              "-filter_complex", f"[0:v][1:v]overlay={x}:{y}:eof_action=repeat:format=auto[v]",
+                              "-map", "[v]", "-map", "0:a?", "-map_chapters", "0", "-map_metadata", "0",
+                              *encoder_args(encoder),
+                              "-c:a", "copy", "-movflags", "+faststart", str(output.resolve())],
+                             total, tmp)
+
+    return run
+
+
+# --------------------------------------------------------------------------
+# labels and evaluation
+# --------------------------------------------------------------------------
+
+def fmt_time(t: float) -> str:
+    m, sec = divmod(t, 60)
+    return f"{int(m)}:{sec:04.1f}"
+
+
+def parse_time(v: str) -> float:
+    """Accept seconds ('83.5'), m:ss ('1:23.5') or h:mm:ss."""
+    t = 0.0
+    for part in v.strip().split(":"):
+        t = t * 60 + float(part)
+    return t
+
+
+def read_labels(path: Path) -> list[tuple[float, float]]:
+    """One rally per line: 'start,end' (seconds or m:ss.s). '#' starts a comment."""
+    out = []
+    for n, line in enumerate(path.read_text().splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        try:
+            s, e = (parse_time(x) for x in line.replace(";", ",").split(","))
+        except ValueError:
+            sys.exit(f"{path}:{n}: expected 'start,end', got {line!r}")
+        if e <= s:
+            sys.exit(f"{path}:{n}: end before start")
+        out.append((s, e))
+    return sorted(out)
+
+
+def write_labels(path: Path, video: Path, phases: list[tuple[float, float]], set_gap: float) -> None:
+    lines = [f"# Ballwechsel in {video.name}: eine Zeile pro Ballwechsel, 'start,ende' in m:ss.s",
+             "# Vorschlag aus der Erkennung: Anfang = Aufschlag, Ende = Ball tot. Bitte korrigieren,",
+             "# fehlende Ballwechsel ergaenzen, falsche loeschen. Kommentare mit '#'."]
+    for i, set_phases in enumerate(split_sets(phases, set_gap), 1):
+        lines.append(f"# Satz {i} (erkannt: {len(set_phases)} Ballwechsel)")
+        lines += [f"{fmt_time(s)},{fmt_time(e)}" for s, e in set_phases]
+    path.write_text("\n".join(lines) + "\n")
+
+
+# --------------------------------------------------------------------------
+# labels from a hand-made edit
+# --------------------------------------------------------------------------
+
+THUMB_W, THUMB_H = 96, 54
+
+
+def _thumbs(cmd: list[str], mask: tuple[float, float, float, float] | None = None):
+    """Small grey thumbnails, normalised for correlation; `mask` (x, y, w, h,
+    relative) is blanked, e.g. an overlay that only the edit has."""
+    import numpy as np
+    raw = subprocess.run(cmd, check=True, capture_output=True).stdout
+    a = np.frombuffer(raw, np.uint8).reshape(-1, THUMB_H, THUMB_W).astype(np.float32)
+    if mask:
+        x, y, w, h = mask
+        a[:, int(y * THUMB_H):int((y + h) * THUMB_H) + 1, int(x * THUMB_W):int((x + w) * THUMB_W) + 1] = 0
+    a = a.reshape(len(a), -1)
+    a -= a.mean(1, keepdims=True)
+    a /= np.linalg.norm(a, axis=1, keepdims=True) + 1e-6
+    return a
+
+
+def edit_pieces(edited: Path, sources: list[Path], fps: float = 10.0, min_piece: float = 1.2,
+                mask: tuple[float, float, float, float] | None = None) -> list[dict]:
+    """Find where every part of a hand-made edit comes from: each frame of
+    the edit (sampled at `fps`) is matched against the keyframes of the
+    source videos by image correlation on small grey thumbnails; runs with a
+    constant offset (source time - edit time) are one piece of the edit."""
+    import numpy as np
+
+    src, meta = [], []
+    for v in sources:
+        kt = keyframe_times(v)
+        a = _thumbs(["ffmpeg", "-v", "error", "-skip_frame", "nokey", "-i", str(v), "-map", "0:v:0",
+                     "-vf", f"scale={THUMB_W}:{THUMB_H},format=gray", "-fps_mode", "passthrough",
+                     "-f", "rawvideo", "-"], mask)
+        n = min(len(a), len(kt))
+        src.append(a[:n])
+        meta += [(v, t) for t in kt[:n]]
+        print(f"{v.name}: {n} keyframes", file=sys.stderr)
+    man = _thumbs(["ffmpeg", "-v", "error", "-i", str(edited), "-map", "0:v:0",
+                   "-vf", f"fps={fps},scale={THUMB_W}:{THUMB_H},format=gray", "-f", "rawvideo", "-"], mask)
+    sim = man @ np.concatenate(src).T
+    best, score = sim.argmax(1), sim.max(1)
+    step = 1.0 / fps
+    # per edit frame: source video and offset (source time - edit time);
+    # a running median over 0.9 s removes single frames that match a similar
+    # moment elsewhere (static camera), a cut shows as a jump of the offset
+    vids = np.array([sources.index(meta[b][0]) for b in best])
+    offs = np.array([meta[b][1] - i * step for i, b in enumerate(best)])
+    key = vids * 100000.0 + offs                      # median over video and offset at once
+    k = 4
+    pad = np.concatenate([np.full(k, key[0]), key, np.full(k, key[-1])])
+    med = np.median(np.lib.stride_tricks.sliding_window_view(pad, 2 * k + 1), axis=1)
+    out: list[dict] = []
+    for i, mk in enumerate(med):
+        v = sources[int(round(mk / 100000.0))]
+        off = mk - sources.index(v) * 100000.0
+        m = i * step
+        cur = out[-1] if out else None
+        if cur and cur["video"] == v and abs(off - cur["offset"]) < 0.75:
+            cur.update(edit_end=m, src_end=m + cur["offset"], n=cur["n"] + 1, sim=cur["sim"] + float(score[i]))
+        else:
+            out.append({"video": v, "offset": off, "edit_start": m, "edit_end": m,
+                        "src_start": m + off, "src_end": m + off, "n": 1, "sim": float(score[i])})
+    joined: list[dict] = []
+    for pc in (pc for pc in out if pc["n"] * step >= min_piece):
+        last = joined[-1] if joined else None
+        if last and last["video"] == pc["video"] and abs(pc["offset"] - last["offset"]) < 0.75 \
+                and pc["edit_start"] - last["edit_end"] < 2.0:
+            last.update(edit_end=pc["edit_end"], src_end=pc["src_end"], n=last["n"] + pc["n"],
+                        sim=last["sim"] + pc["sim"])
+        else:
+            joined.append(pc)
+    out = joined
+    for pc in out:
+        pc["src_end"] += step
+        pc["edit_end"] += step
+        pc["sim"] = round(pc["sim"] / pc["n"], 3)
+    covered = sum(pc["edit_end"] - pc["edit_start"] for pc in out)
+    print(f"{edited.name}: {len(out)} pieces, {covered:.0f}s of {len(man) * step:.0f}s assigned, "
+          f"mean similarity {float(score.mean()):.2f}", file=sys.stderr)
+    return out
+
+
+# scoreboard of the edit (layout of scoreboard.py / tabletennis_scoreboard_obs):
+# box = the two number columns (games, points), relative to the video
+SCORE_BOX = (0.195, 0.883, 0.070, 0.086)
+
+
+def read_edit_score(edited: Path, box=SCORE_BOX, fps: float = 10.0, threshold: float = 7.0) -> list[list[tuple[float, str]]]:
+    """Who won each rally, from the scoreboard burnt into the edit: a change
+    of the top points cell is a point for top (T), of the bottom cell for
+    bottom (B); both at once (with the games) starts the next set. Returns
+    per set the list of (edit time, 'T'/'B')."""
+    import numpy as np
+
+    w, h, _ = probe_video(edited)
+    x, y, bw, bh = (round(box[0] * w), round(box[1] * h), round(box[2] * w), round(box[3] * h))
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(edited), "-map", "0:v:0",
+                          "-vf", f"fps={fps},crop={bw}:{bh}:{x}:{y},format=gray", "-f", "rawvideo", "-"],
+                         check=True, capture_output=True).stdout
+    a = np.frombuffer(raw, np.uint8).reshape(-1, bh, bw).astype(np.int16)
+    n = len(a)
+    cols = slice(bw * 58 // 100, bw * 98 // 100)          # the points column
+    top, bottom = a[:, bh * 10 // 100: bh * 42 // 100, cols], a[:, bh * 58 // 100: bh * 95 // 100, cols]
+
+    def changes(r):
+        # difference over 0.6 s, so that fades count fully; one peak per change
+        f = r.reshape(n, -1)
+        d = np.zeros(n)
+        d[3:-3] = np.abs(f[6:] - f[:-6]).mean(1)
+        out: list[int] = []
+        for i in np.argsort(-d):
+            if d[i] < threshold:
+                break
+            if all(abs(int(i) - j) > 10 for j in out):
+                out.append(int(i))
+        return out
+
+    ev = sorted([(i, "T") for i in changes(top)] + [(i, "B") for i in changes(bottom)])
+    sets: list[list[tuple[float, str]]] = [[]]
+    k = 0
+    while k < len(ev):
+        i, side = ev[k]
+        if k + 1 < len(ev) and ev[k + 1][0] - i <= 4 and ev[k + 1][1] != side:
+            if sets[-1]:
+                sets.append([])              # both cells at once: new set, 0:0
+            k += 2
+            continue
+        sets[-1].append((round(i / fps, 2), side))
+        k += 1
+    return [st for st in sets if st]
+
+
+def write_edit_labels(edited: Path, sources: list[Path], pieces: list[dict], set_gap: float, force: bool) -> None:
+    for v in sources:
+        mine = [(pc["src_start"], pc["src_end"]) for pc in pieces if pc["video"] == v]
+        out = v.with_suffix(".truth.csv")
+        if out.exists() and not force:
+            sys.exit(f"{out} exists, use --force to overwrite")
+        lines = [f"# Ballwechsel in {v.name}, aus dem Handschnitt {edited.name} abgeleitet",
+                 "# (Schnittpunkte des Handschnitts, also mit dessen Vor- und Nachlauf; Genauigkeit ~0.5 s).",
+                 "# Eine Zeile pro Ausschnitt 'start,ende' in m:ss.s; Kommentare mit '#'."]
+        for i, st in enumerate(split_sets(mine, set_gap), 1):
+            lines.append(f"# Satz {i}: {len(st)} Ausschnitte")
+            lines += [f"{fmt_time(a)},{fmt_time(b)}" for a, b in st]
+        out.write_text("\n".join(lines) + "\n")
+        print(f"{out}: {len(mine)} pieces")
+    other = [pc for pc in pieces if pc["video"] not in sources]
+    if other:
+        print(f"WARNING: {len(other)} pieces matched no source", file=sys.stderr)
+
+
+def overlap(a: tuple[float, float], b: tuple[float, float]) -> float:
+    return max(0.0, min(a[1], b[1]) - max(a[0], b[0]))
+
+
+def covered(iv: tuple[float, float], others: list[tuple[float, float]]) -> float:
+    """Seconds of iv covered by the (non-overlapping) intervals in others."""
+    return sum(overlap(iv, o) for o in others)
+
+
+def evaluate(truth: list[tuple[float, float]], segs: list[tuple[float, float]], hit_ratio: float = 0.5) -> dict:
+    """Compare cut segments with labelled rallies.
+
+    A rally counts as found when at least hit_ratio of it is in the cut,
+    a segment counts as false when it overlaps no labelled rally at all."""
+    found = [t for t in truth if covered(t, segs) >= hit_ratio * (t[1] - t[0])]
+    missed = [t for t in truth if t not in found]
+    cut_start = [t for t in found if covered((t[0], t[0] + 1.0), segs) < 0.99]
+    cut_end = [t for t in found if covered((t[1] - 1.0, t[1]), segs) < 0.99]
+    false = [s for s in segs if covered(s, truth) == 0]
+    rally_s = sum(e - s for s, e in truth)
+    kept_s = sum(e - s for s, e in segs)
+    rally_in_cut = sum(covered(t, segs) for t in truth)
+    return {
+        "rallies": len(truth), "found": len(found), "missed": missed,
+        "start_cut_off": cut_start, "end_cut_off": cut_end, "false_segments": false,
+        "rally_seconds": rally_s, "rally_seconds_missing": rally_s - rally_in_cut,
+        "kept_seconds": kept_s, "pause_seconds_kept": kept_s - rally_in_cut,
+    }
+
+
+def print_eval(video: Path, r: dict) -> None:
+    print(f"{video.name}: {r['found']}/{r['rallies']} Ballwechsel gefunden")
+    print(f"  Spielzeit fehlt im Schnitt: {r['rally_seconds_missing']:6.1f}s von {r['rally_seconds']:.1f}s")
+    print(f"  Pause/Puffer im Schnitt:    {r['pause_seconds_kept']:6.1f}s von {r['kept_seconds']:.1f}s geschnittenem Material")
+    for title, key in (("verpasst", "missed"), ("Anfang abgeschnitten", "start_cut_off"),
+                       ("Ende abgeschnitten", "end_cut_off"), ("Fehlalarm (kein Ballwechsel)", "false_segments")):
+        if r[key]:
+            print(f"  {title}: " + ", ".join(f"{fmt_time(s)}-{fmt_time(e)}" for s, e in r[key]))
+
+
+# --------------------------------------------------------------------------
+# preview
+# --------------------------------------------------------------------------
+
+def preview(video: Path, zones: dict, at: float, out: Path, model_name: str | None) -> None:
+    import cv2
+    import numpy as np
+
+    src_w, src_h, _ = probe_video(video)
+    h = round(src_h * ANALYSIS_WIDTH / src_w / 2) * 2
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-ss", str(at), "-i", str(video), "-frames:v", "1",
+         "-vf", f"scale={ANALYSIS_WIDTH}:{h}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+        check=True, capture_output=True).stdout
+    img = np.frombuffer(raw, np.uint8).reshape(h, ANALYSIS_WIDTH, 3).copy()
+    colors = [(0, 255, 255), (255, 0, 255), (0, 255, 0), (255, 128, 0)]
+    for (name, poly), col in zip(zones["sides"].items(), colors):
+        pts = np.array([[x * ANALYSIS_WIDTH, y * h] for x, y in poly], np.int32)
+        cv2.polylines(img, [pts], True, col, 2)
+        cv2.putText(img, name, tuple(pts[0]), cv2.FONT_HERSHEY_SIMPLEX, 0.8, col, 2)
+    if model_name:
+        from ultralytics import YOLO
+        res = YOLO(model_name).predict(img, classes=[0], verbose=False)[0]
+        img = res.plot(img=img)
+        boxes = res.boxes.xyxy.cpu().numpy()
+        kp = res.keypoints.xy.cpu().numpy()
+        kc = res.keypoints.conf.cpu().numpy()
+        persons = []
+        for b, k, c in zip(boxes, kp, kc):
+            p = person_from_pose(b, k, c, ANALYSIS_WIDTH, h, zones)
+            persons.append(p)
+            fx, fy = int(p.foot_x * ANALYSIS_WIDTH), int(p.foot_y * h)
+            cv2.circle(img, (fx, fy), 6, (0, 0, 255) if p.crouch else (255, 255, 255), -1)
+            cv2.putText(img, f"{p.knee_angle:.0f}", (fx + 8, fy), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        active, detail = judge_frame(persons, zones)
+        cv2.putText(img, f"{at:.1f}s active={int(active)} {detail}", (10, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255) if active else (255, 255, 255), 2)
+    cv2.imwrite(str(out), img)
+    print(out)
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def add_hw(ap: argparse.ArgumentParser) -> None:
+    ap.add_argument("--device", default="auto",
+                    help="pose model device: auto (CUDA if available), cpu, cuda:0, cuda:1, ...")
+    ap.add_argument("--hwaccel", default="none",
+                    help="ffmpeg hardware decoding: none, cuda (NVIDIA NVDEC), auto, vaapi, d3d11va, ...")
+
+
+def add_scoreboard(ap: argparse.ArgumentParser) -> None:
+    ap.add_argument("--title", help="event/match title, stored in the output and shown on the scoreboard")
+    ap.add_argument("--expect", help="real set scores to check the detection against, e.g. '9:11,10:12,11:9'; "
+                                     "default: set_scores from the match file")
+    g = ap.add_argument_group("scoreboard (burnt in, needs re-encoding)")
+    g.add_argument("--scoreboard", type=Path, metavar="MATCH.json",
+                   help="burn in a scoreboard; the file names the players and who won each rally")
+    g.add_argument("--encoder", default="libx264",
+                   help="video encoder for the burn-in: libx264 (CPU), h264_nvenc / hevc_nvenc (NVIDIA)")
+    g.add_argument("--scoreboard-width", type=float, default=0.35, help="width as part of the video width")
+    g.add_argument("--scoreboard-pos", choices=["tl", "tr", "bl", "br"], default="tl",
+                   help="corner: top/bottom + left/right")
+    g.add_argument("--font", help="regular font file (default: Helvetica-like system font)")
+    g.add_argument("--font-bold", help="bold font file")
+    if not any(a.dest == "hwaccel" for a in ap._actions):
+        g.add_argument("--hwaccel", default="none", help="ffmpeg hardware decoding for the re-encode")
+    lg = ap.add_argument_group("progress and debug logs")
+    lg.add_argument("--events", action="store_true",
+                    help=f"print machine-readable progress lines ('{EVENT_PREFIX.strip()} {{json}}') on stdout")
+    lg.add_argument("--debug-log", type=Path, metavar="BASE",
+                    help="write BASE.debug.log (human) and BASE.debug.jsonl (JSON lines); "
+                         "default: next to the output file")
+    lg.add_argument("--no-debug-log", action="store_true", help="do not write debug logs")
+
+
+def add_params(ap: argparse.ArgumentParser) -> None:
+    d = Params()
+    ap.add_argument("--max-gap", type=float, default=d.max_gap, help="merge phases closer than this (s)")
+    ap.add_argument("--min-len", type=float, default=d.min_len, help="drop phases shorter than this (s)")
+    ap.add_argument("--pre", type=float, default=d.pre, help="padding before a rally (s)")
+    ap.add_argument("--post", type=float, default=d.post, help="padding after a rally (s)")
+    ap.add_argument("--set-gap", type=float, default=d.set_gap, help="pause that starts a new set (s)")
+    ap.add_argument("--min-set-rallies", type=int, default=d.min_set_rallies,
+                    help="warn when a set has fewer rallies")
+
+
+def params_from(args) -> Params:
+    return Params(max_gap=args.max_gap, min_len=args.min_len, pre=args.pre, post=args.post,
+                  set_gap=args.set_gap, min_set_rallies=args.min_set_rallies)
+
+
+def segments_for(video: Path, csv_path: Path, p: Params) -> list[tuple[float, float]]:
+    _, _, dur = probe_video(video)
+    return build_segments(read_csv(csv_path), keyframe_times(video), dur, p)
+
+
+def need_csv(video: Path, csv_path: Path | None) -> Path:
+    path = csv_path or video.with_suffix(".ttcut.csv")
+    if not path.exists():
+        sys.exit(f"{path} missing, run 'analyze' first")
+    return path
+
+
+def parse_set_scores(v: str | list) -> list[tuple[int, int]]:
+    """'9:11, 10:12' or ['9:11', '10:12'] -> [(9, 11), (10, 12)]"""
+    items = v if isinstance(v, list) else [x for x in v.replace(";", ",").split(",")]
+    out = []
+    for x in items:
+        x = str(x).strip()
+        if not x:
+            continue
+        a, _, b = x.partition(":")
+        try:
+            out.append((int(a), int(b)))
+        except ValueError:
+            sys.exit(f"invalid set score {x!r}, expected e.g. 11:9")
+    return out
+
+
+def check_expected(counts: list[int], expected: list[tuple[int, int]]) -> bool:
+    """Compare detected rallies per set with the points of the real result."""
+    ok = len(counts) == len(expected)
+    rows = []
+    print(f"check against result ({len(expected)} set(s) expected, {len(counts)} detected):")
+    for i in range(max(len(counts), len(expected))):
+        c = counts[i] if i < len(counts) else None
+        e = expected[i] if i < len(expected) else None
+        pts = sum(e) if e else None
+        if c is None:
+            note = "set not in the videos"
+        elif e is None:
+            note = "no result for this set"
+        elif c == pts:
+            note = "ok"
+        else:
+            note = f"{c - pts:+d} ({'rallies split or false alarms' if c > pts else 'rallies missed'})"
+        ok &= note == "ok"
+        rows.append({"set": i + 1, "expected": f"{e[0]}:{e[1]}" if e else None, "expected_points": pts,
+                     "detected": c, "diff": (c - pts) if c is not None and pts is not None else None,
+                     "note": note})
+        es = f"{e[0]}:{e[1]} = {pts:2d} points" if e else "-"
+        print(f"  Satz {i + 1}: {es:>18}   detected {c if c is not None else '-':>3}   {note}")
+    REP.event("check", ok=ok, sets=rows)
+    return ok
+
+
+def print_segments(video: Path, sets, p: Params, total: float | None = None, first_set: int = 1) -> None:
+    segs = [s for st in sets for s in st]
+    kept = sum(e - s for s, e in segs)
+    extra = f" of {total:.0f}s ({100 * kept / total:.0f}%)" if total else ""
+    print(f"{video.name}: {len(segs)} rallies in {len(sets)} set(s), {kept:.0f}s kept{extra}")
+    for n, st in enumerate(sets, first_set):
+        warn = f"  WARNING: fewer than {p.min_set_rallies} rallies, rallies missed or set incomplete" \
+            if len(st) < p.min_set_rallies else ""
+        print(f" Satz {n}: {len(st)} rallies, {fmt_time(st[0][0])} - {fmt_time(st[-1][1])}{warn}")
+        for s, e in st:
+            print(f"  {fmt_time(s):>8} - {fmt_time(e):>8}  ({e - s:5.1f}s)")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    a = sub.add_parser("analyze", help="per-keyframe rally detection to CSV")
+    a.add_argument("video", type=Path)
+    a.add_argument("--zones", type=Path, default=Path("zones.json"))
+    a.add_argument("--model", default="yolov8n-pose.pt")
+    a.add_argument("--width", type=int, default=ANALYSIS_WIDTH)
+    a.add_argument("-o", "--csv", type=Path)
+    add_hw(a)
+
+    s = sub.add_parser("segments", help="print smoothed rally segments from a CSV")
+    s.add_argument("video", type=Path)
+    s.add_argument("--csv", type=Path)
+    s.add_argument("--json", action="store_true", help="print segments as JSON")
+    s.add_argument("--expect", help="real set scores to check against, e.g. '9:11,10:12,11:9'")
+    add_params(s)
+
+    c = sub.add_parser("cut", help="cut and join rallies of one or more analysed videos")
+    c.add_argument("videos", type=Path, nargs="+")
+    c.add_argument("-o", "--output", type=Path, required=True)
+    c.add_argument("--keep-clips", action="store_true")
+    add_scoreboard(c)
+    add_params(c)
+
+    p = sub.add_parser("preview", help="draw zones (and detections) on one frame")
+    p.add_argument("video", type=Path)
+    p.add_argument("--zones", type=Path, default=Path("zones.json"))
+    p.add_argument("--at", type=float, default=10.0, help="time in seconds")
+    p.add_argument("--model", help="also run the pose model, e.g. yolov8n-pose.pt")
+    p.add_argument("-o", "--out", type=Path, default=Path("preview.jpg"))
+
+    lb = sub.add_parser("label", help="write a label proposal (<video>.truth.csv) to correct by hand")
+    lb.add_argument("video", type=Path)
+    lb.add_argument("--csv", type=Path)
+    lb.add_argument("-o", "--out", type=Path)
+    lb.add_argument("--force", action="store_true", help="overwrite an existing label file")
+    add_params(lb)
+
+    ev = sub.add_parser("eval", help="compare detected rallies with hand-made labels")
+    ev.add_argument("video", type=Path)
+    ev.add_argument("--csv", type=Path)
+    ev.add_argument("--truth", type=Path, help="default: <video>.truth.csv")
+    ev.add_argument("--json", action="store_true")
+    add_params(ev)
+
+    fe = sub.add_parser("from-edit", help="write <source>.truth.csv labels from a hand-made edit of the sources")
+    fe.add_argument("edited", type=Path, help="the hand-cut video")
+    fe.add_argument("sources", type=Path, nargs="+", help="the raw videos it was cut from")
+    fe.add_argument("--fps", type=float, default=10.0, help="sampling rate of the edit")
+    fe.add_argument("--json", type=Path, help="also write the found pieces as JSON")
+    fe.add_argument("--set-gap", type=float, default=Params().set_gap)
+    fe.add_argument("--force", action="store_true", help="overwrite existing label files")
+    fe.add_argument("--no-score", action="store_true", help="the edit has no scoreboard to read")
+    fe.add_argument("--score-box", help="x,y,w,h of the scoreboard's number columns relative to the video, "
+                                        f"default {','.join(map(str, SCORE_BOX))}")
+    fe.add_argument("--match", type=Path, help="match file to write (default: <edit>.match.json)")
+    fe.add_argument("--top", default="Oben")
+    fe.add_argument("--bottom", default="Unten")
+
+    r = sub.add_parser("run", help="analyze + cut in one go")
+    r.add_argument("videos", type=Path, nargs="+")
+    r.add_argument("-o", "--output", type=Path, required=True)
+    r.add_argument("--zones", type=Path, default=Path("zones.json"))
+    r.add_argument("--model", default="yolov8n-pose.pt")
+    r.add_argument("--width", type=int, default=ANALYSIS_WIDTH)
+    r.add_argument("--reanalyze", action="store_true", help="ignore existing CSVs")
+    r.add_argument("--dry-run", action="store_true", help="analyze and check only, do not cut")
+    r.add_argument("--keep-clips", action="store_true")
+    add_hw(r)
+    add_scoreboard(r)
+    add_params(r)
+
+    args = ap.parse_args()
+    default_csv = lambda v: v.with_suffix(".ttcut.csv")
+
+    if args.cmd == "analyze":
+        analyze(args.video, load_zones(args.zones), args.model, args.csv or default_csv(args.video), args.width,
+                args.device, args.hwaccel)
+    elif args.cmd == "segments":
+        p = params_from(args)
+        segs = segments_for(args.video, need_csv(args.video, args.csv), p)
+        if args.json:
+            print(json.dumps(split_sets(segs, p.set_gap)))
+        else:
+            sets = split_sets(segs, p.set_gap)
+            print_segments(args.video, sets, p, probe_video(args.video)[2])
+            if args.expect:
+                check_expected([len(st) for st in plan_video(args.video, need_csv(args.video, args.csv), p)],
+                               parse_set_scores(args.expect))
+    elif args.cmd == "label":
+        p = params_from(args)
+        out = args.out or args.video.with_suffix(".truth.csv")
+        if out.exists() and not args.force:
+            sys.exit(f"{out} exists, use --force to overwrite your corrections")
+        write_labels(out, args.video, rally_phases(read_csv(need_csv(args.video, args.csv)), p), p.set_gap)
+        print(out)
+    elif args.cmd == "eval":
+        p = params_from(args)
+        truth = read_labels(args.truth or args.video.with_suffix(".truth.csv"))
+        res = evaluate(truth, segments_for(args.video, need_csv(args.video, args.csv), p))
+        if args.json:
+            print(json.dumps(res))
+        else:
+            print_eval(args.video, res)
+    elif args.cmd == "from-edit":
+        box = tuple(float(x) for x in args.score_box.split(",")) if args.score_box else SCORE_BOX
+        mask = None if args.no_score else (box[0] - 0.2, box[1] - 0.03, box[2] + 0.23, box[3] + 0.06)
+        pieces = edit_pieces(args.edited, args.sources, args.fps, mask=mask)
+        if args.json:
+            args.json.write_text(json.dumps([{**pc, "video": str(pc["video"])} for pc in pieces], indent=1))
+        write_edit_labels(args.edited, args.sources, pieces, args.set_gap, args.force)
+        if not args.no_score:
+            sets = read_edit_score(args.edited, box, args.fps)
+            seqs = ["".join(k for _, k in st) for st in sets]
+            scores = [f"{q.count('T')}:{q.count('B')}" for q in seqs]
+            for n, q in enumerate(seqs, 1):
+                print(f"Satz {n}: {scores[n - 1]:>6}  {len(q):2d} Ballwechsel  {q}")
+            out = args.match or args.edited.with_suffix(".match.json")
+            out.write_text(json.dumps({"top": args.top, "bottom": args.bottom, "first_server": "top", "best_of": 5,
+                                       "set_scores": scores, "sets": seqs,
+                                       "points_at": [[t for t, _ in st] for st in sets]},
+                                      indent=2, ensure_ascii=False), encoding="utf-8")
+            print(f"{out}: Punktfolge aus dem Scoreboard des Schnitts (first_server/Namen bitte pruefen)")
+    elif args.cmd == "preview":
+        preview(args.video, load_zones(args.zones), args.at, args.out, args.model)
+    elif args.cmd in ("cut", "run"):
+        base = None if args.no_debug_log else (args.debug_log or args.output.with_suffix(""))
+        REP.open(base, args.events)
+        env = environment_info()
+        REP.event("start", cmd=args.cmd, args={k: v for k, v in vars(args).items()}, env=env)
+        print(f"ttcut {' '.join(sys.argv[1:])}", file=sys.stderr)
+        print("environment: " + ", ".join(f"{k}={v}" for k, v in env.items() if k not in ("argv",)),
+              file=sys.stderr)
+        try:
+            cut_or_run(args, default_csv)
+        except SystemExit as e:
+            if e.code not in (None, 0):
+                REP.event("error", message=str(e.code))
+            raise
+        except BaseException as e:  # noqa: BLE001
+            REP.event("error", message=f"{type(e).__name__}: {e}", traceback=traceback.format_exc())
+            traceback.print_exc()
+            sys.exit(1)
+        finally:
+            REP.event("end", log_human=f"{base}.debug.log" if base else None,
+                      log_json=f"{base}.debug.jsonl" if base else None)
+            REP.close()
+
+
+def set_info(n: int, plan: SetPlan, expected: list, live: LiveScore | None) -> dict:
+    d = {"set": n, "video": plan.video.name, "rallies": len(plan.rallies),
+         "start": round(plan.segments[0][0], 2) if plan.segments else None,
+         "end": round(plan.segments[-1][1], 2) if plan.segments else None,
+         "kept_s": round(sum(e - s for s, e in plan.segments), 1),
+         "rally_times": [[round(a, 2), round(b, 2)] for a, b in plan.rallies]}
+    if n - 1 < len(expected):
+        a, b = expected[n - 1]
+        d.update(expected=f"{a}:{b}", expected_points=a + b, diff=len(plan.rallies) - a - b)
+    if live and live.states and n - 1 < len(live.states):
+        st = live.states[n - 1][min(len(plan.rallies), len(live.states[n - 1]) - 1)]
+        d.update(score=f"{st.top_points}:{st.bottom_points}", games=f"{st.top_games}:{st.bottom_games}")
+    return d
+
+
+def cut_or_run(args, default_csv) -> None:
+    plans: list[SetPlan] = []
+    p = params_from(args)
+    title = args.title
+    expected = parse_set_scores(args.expect) if args.expect else []
+    match = None
+    if args.scoreboard:
+        from scoreboard import load_match
+        match = load_match(args.scoreboard)
+        title = title or match.title
+        expected = expected or match.set_scores
+    live = LiveScore(p, match, expected)
+
+    todo = {}
+    if args.cmd == "run":
+        for v in args.videos:
+            if args.reanalyze or not default_csv(v).exists():
+                todo[v] = keyframe_times(v)
+    prog = Progress(sum(len(t) for t in todo.values()), len(args.videos))
+    REP.event("plan", videos=[str(v) for v in args.videos], to_analyze=[str(v) for v in todo],
+              keyframes_total=prog.total, params=asdict(p), expected=[f"{a}:{b}" for a, b in expected],
+              title=title)
+
+    set_no = 1
+    for k, v in enumerate(args.videos, 1):
+        csv_path = default_csv(v)
+        if v in todo:
+            analyze(v, load_zones(args.zones), args.model, csv_path, args.width, args.device, args.hwaccel,
+                    prog, live, set_no - 1, k, todo[v])
+        if not csv_path.exists():
+            sys.exit(f"{csv_path} missing, run 'analyze' first")
+        vplans = plan_video(v, csv_path, p)
+        print_segments(v, [sp.segments for sp in vplans], p, probe_video(v)[2], set_no)
+        for sp in vplans:
+            REP.event("set", **set_info(set_no, sp, expected, live))
+            set_no += 1
+        plans += vplans
+    if expected:
+        check_expected([len(sp.rallies) for sp in plans], expected)
+    if getattr(args, "dry_run", False):
+        return
+    overlay = None
+    if args.scoreboard:
+        overlay = burn_scoreboard(plans, args.scoreboard, args.output, args.encoder, args.hwaccel,
+                                  args.scoreboard_width, args.scoreboard_pos, args.font, args.font_bold, title)
+    cut(plans, args.output, args.keep_clips, overlay, title)
+    size = args.output.stat().st_size if args.output.exists() else None
+    REP.event("written", output=str(args.output), bytes=size)
+    print(f"written {args.output}")
+
+
+if __name__ == "__main__":
+    main()

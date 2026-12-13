@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pt
+*.ttcut.csv
+preview*.jpg
+ttcut-*/
+*.debug.log
+*.debug.jsonl
+*.match.json
