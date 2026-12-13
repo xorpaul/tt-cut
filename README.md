@@ -1,0 +1,184 @@
+# tt-cut
+
+Schneidet Tischtennis-Videos einer statischen Kamera automatisch auf die Ballwechsel zusammen. Konzept und Hintergründe stehen in [projektkonzept_tischtennis_auto_cut.md](projektkonzept_tischtennis_auto_cut.md).
+
+## Funktionsweise
+
+1. Nur die Keyframes des Videos werden dekodiert (bei der Canon R5 C alle 0,5 s) und auf 960px Breite skaliert.
+2. `yolov8n-pose` erkennt die Personen. Eine Person zählt, wenn ihr Fußpunkt in einer der Zonen aus `zones.json` liegt; sie gilt als spielbereit, wenn ihr Kniewinkel unter `crouch_knee_angle` liegt.
+3. Ein Keyframe ist „aktiv“, wenn auf jeder Seite mindestens ein Spieler in der Zone und spielbereit ist.
+4. Aktive Phasen werden geglättet (Lücken zusammenführen, Kurzes verwerfen, Puffer davor und danach), auf Keyframes gerundet und mit `ffmpeg -c copy` ohne Neukodieren ausgeschnitten und zusammengefügt.
+
+## Voraussetzungen
+
+- `ffmpeg` und `ffprobe` mit H.264-Decoder (unter EL aus RPM Fusion, nicht `ffmpeg-free`)
+- Python 3.10+
+
+```bash
+python3 -m venv .venv
+```
+
+```bash
+.venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+```
+
+```bash
+.venv/bin/pip install -r requirements.txt
+```
+
+Das Pose-Modell `yolov8n-pose.pt` lädt ultralytics beim ersten Aufruf herunter.
+
+## GUI
+
+`gui.py` ist ein kleines Fenster für alle Einstellungen (tkinter, unter Windows in Python enthalten). Start unter Windows per Doppelklick auf `start_gui.bat`, sonst:
+
+```bash
+.venv/bin/python gui.py
+```
+
+- **Videos:** Dateien hinzufügen, entfernen und mit ▲/▼ in Aufnahme-Reihenfolge bringen; Ausgabedatei wählen.
+- **Spiel:** Rundenspiel (Spielbericht-URL von mytischtennis.de/click-tt eintragen, „Spielbericht laden“, Spiel auswählen; Spielerfilter z. B. den eigenen Namen), Firmenrunde Karlsruhe oder Turnier / Vereinsmeisterschaft / freies Spiel (Veranstaltung und Runde frei eingeben, z. B. „Vereinsmeisterschaften Neureut 2026“). Namen und Satzergebnisse werden beim Rundenspiel aus dem Spielbericht übernommen, sonst von Hand eingetragen. Die Satzergebnisse prüfen die Zahl der erkannten Ballwechsel pro Satz.
+- **Scoreboard:** einbrennen ja/nein, erster Aufschlag, Best of, Position, Punktfolge (eine Zeile pro Satz aus T/B).
+- **Hardware:** „GPU erkennen“ stellt Erkennung (CUDA), Dekodierung (NVDEC) und Kodierung (NVENC) passend ein; beim ersten Start automatisch.
+- **Nur prüfen** analysiert und vergleicht mit den Satzergebnissen, ohne zu schneiden. **Analysieren + Schneiden** erzeugt das Video. Die Ausgabe von ttcut erscheint rechts im Fenster.
+- **Fortschritt:** Gesamtbalken über alle Dateien und Schritte (Analyse, Schneiden, Einbrennen) und ein Balken für den aktuellen Schritt, dazu fps, Faktor zur Echtzeit und Restzeit. Während der Analyse steht darunter der aktuelle Satz mit der Zahl der erkannten Ballwechsel; mit Punktfolge (T/B) auch der daraus berechnete Stand, mit Satzergebnis zum Vergleich die erwartete Punktzahl.
+- **Sätze:** Tabelle aller Sätze mit Datei, erkannten Ballwechseln, Ergebnis laut Spielbericht, Abweichung, Stand und Zeit im Video; Abweichungen rot.
+- **Debug-Log:** jeder Lauf schreibt neben die Ausgabe `<name>.debug.log` (für Menschen: Konsolenausgabe mit Zeitstempel, Umgebung, ffmpeg-Fehler) und `<name>.debug.jsonl` (für Werkzeuge/KI: ein JSON-Objekt pro Zeile, mit allen Parametern, jedem Keyframe samt erkannten Personen, Sätzen, Prüfung und Fehlern mit Traceback). „KI-Zusammenfassung kopieren“ legt das JSON-Log ohne die Keyframe-Zeilen in die Zwischenablage (wenige KB, zum Einfügen in einen Chat); für eine Feinanalyse die ganze `.jsonl` anhängen.
+
+Die Einstellungen werden in `~/.ttcut_gui.json` gespeichert. Den Spielbericht gibt es auch auf der Kommandozeile:
+
+```bash
+.venv/bin/python report.py "<Spielbericht-URL>" --player "Andreas Paul"
+```
+
+## Benutzung
+
+Zonen prüfen und anpassen (zeichnet Zonen, Skelette, Fußpunkte und Kniewinkel auf ein Bild):
+
+```bash
+.venv/bin/python ttcut.py preview /pfad/MVI_0813.MP4 --at 40 --model yolov8n-pose.pt -o preview.jpg
+```
+
+Alles in einem Schritt, mehrere Sätze werden zu einem Video zusammengefügt:
+
+```bash
+.venv/bin/python ttcut.py run /pfad/MVI_0813.MP4 /pfad/MVI_0814.MP4 /pfad/MVI_0815.MP4 -o spiel.mp4
+```
+
+`run` speichert die Analyse je Video als `<name>.ttcut.csv` neben dem Video und verwendet sie beim nächsten Aufruf wieder. Die Glättung lässt sich so ohne neue Analyse nachjustieren:
+
+```bash
+.venv/bin/python ttcut.py segments /pfad/MVI_0813.MP4 --max-gap 3 --pre 1.5 --post 1.5
+```
+
+| Option | Standard | Bedeutung |
+|---|---|---|
+| `--max-gap` | 2,5 s | aktive Phasen mit kleinerer Lücke zusammenführen |
+| `--min-len` | 1,5 s | kürzere Phasen als Fehlalarm verwerfen |
+| `--pre` / `--post` | 0,5 s / 2,0 s | Puffer vor und nach einem Ballwechsel (an einem Handschnitt gemessen) |
+| `--set-gap` | 40 s | eine längere Pause beginnt einen neuen Satz |
+| `--min-set-rallies` | 11 | Warnung, wenn ein Satz weniger Ballwechsel hat (fehlende Ballwechsel oder unvollständiger Satz) |
+
+## Sätze und Kapitel
+
+Pausen länger als `--set-gap` trennen die Sätze, auch wenn mehrere Sätze in einer Datei stehen. Die Sätze werden über alle Eingabedateien durchnummeriert und im Ergebnis-Video als Kapitel „Satz 1“, „Satz 2“ … gespeichert (VLC: Wiedergabe → Kapitel). Seitenwechsel stören nicht, weil die Zonen an den Tischseiten hängen, nicht an den Spielern. Den Spielstand kennt das Skript nicht: dafür müsste es wissen, wer einen Punkt gewinnt.
+
+## Scoreboard einbrennen (optional)
+
+Mit `--scoreboard MATCH.json` bei `cut` oder `run` wird ein Scoreboard im Stil von `tabletennis_scoreboard_obs` ins Video gezeichnet: Namen, Farbe, Aufschlag-Pfeil, Sätze (orange), Punkte, GAME POINT / MATCH POINT. Jeder erkannte Ballwechsel ist ein Punkt; wer ihn gewonnen hat, steht in der Match-Datei (Vorlage: [match.example.json](match.example.json)):
+
+- `sets`: ein String pro Satz in Aufnahme-Reihenfolge, `T` = oben hat den Punkt gewonnen, `B` = unten. Leerzeichen sind erlaubt (z. B. in Fünfergruppen).
+- `first_server`: wer im ersten Satz zuerst aufschlägt (`top`/`bottom`); in jedem weiteren Satz schlägt der andere zuerst auf.
+- `best_of`: 3, 5 oder 7. Doppel: Namen als `"A / B"`.
+
+Regeln: Satzgewinn mit 11 Punkten und 2 Punkten Vorsprung, Aufschlagwechsel alle 2 Punkte, ab 10:10 nach jedem Punkt. Ein Satz, der laut Match-Datei nicht regelkonform endet, wird gemeldet. Stimmt die Zahl der erkannten Sätze oder Ballwechsel pro Satz nicht mit der Match-Datei überein, bricht `cut` mit einer Meldung ab: dann erst die Erkennung prüfen (`segments`, `eval`) oder die Punktfolge korrigieren.
+
+Das Einbrennen kodiert das Video neu. Auf der CPU (`libx264`) dauert das in 4K etwa so lange wie das Video selbst mal 1,5; mit NVIDIA-Karte deutlich schneller:
+
+```bash
+.venv/bin/python ttcut.py cut /pfad/MVI_0813.MP4 -o satz1.mp4 --scoreboard match.json --encoder h264_nvenc --hwaccel cuda
+```
+
+| Option | Standard | Bedeutung |
+|---|---|---|
+| `--encoder` | `libx264` | `h264_nvenc` / `hevc_nvenc` für NVIDIA |
+| `--scoreboard-width` | 0,35 | Breite als Anteil der Videobreite |
+| `--scoreboard-pos` | `tl` | Ecke: `tl`, `tr`, `bl`, `br` |
+| `--font` / `--font-bold` | Helvetica-ähnliche Systemschrift | eigene Schriftdateien, z. B. `fonts/Helvetica-Bold.ttf` aus dem Scoreboard-Repo |
+
+## Ergebnisse messen und verbessern
+
+1. Einen Vorschlag für die echten Ballwechsel aus der Erkennung erzeugen (ohne Puffer):
+
+   ```bash
+   .venv/bin/python ttcut.py label /pfad/MVI_0813.MP4
+   ```
+
+2. `/pfad/MVI_0813.truth.csv` mit dem Video daneben von Hand korrigieren: eine Zeile pro Ballwechsel, `start,ende` in `m:ss.s` oder Sekunden, Anfang beim Aufschlag, Ende wenn der Ball tot ist. Fehlende Zeilen ergänzen, Fehlalarme löschen. `label` überschreibt die Datei nur mit `--force`.
+
+3. Erkennung und Schnitt dagegen messen:
+
+   ```bash
+   .venv/bin/python ttcut.py eval /pfad/MVI_0813.MP4
+   ```
+
+   Ausgabe: gefundene, verpasste und angeschnittene Ballwechsel, Fehlalarme, fehlende Spielzeit und mitgeschnittene Pausenzeit. Die Glättungs-Optionen wirken auch hier, so lassen sich Werte ohne neue Analyse vergleichen. Nach Änderungen an `zones.json` oder an der Erkennung zuerst `analyze` neu laufen lassen.
+
+### Labels aus einem eigenen Schnitt
+
+Wenn es zu den Rohvideos schon einen von Hand geschnittenen Film gibt, erzeugt `from-edit` die Labels automatisch:
+
+```bash
+.venv/bin/python ttcut.py from-edit "Handschnitt.mp4" MVI_0813.MP4 MVI_0814.MP4 MVI_0815.MP4 --top "Schneider / Horner" --bottom "Paul / Meder"
+```
+
+- Jedes Bild des Schnitts wird per Bildvergleich (kleine Graustufenbilder, Korrelation, Bereich des Scoreboards ausgeblendet) der Stelle im Rohvideo zugeordnet. Jeder zusammenhängende Ausschnitt wird eine Zeile in `<video>.truth.csv`, also mit dem Vor- und Nachlauf des Handschnitts. Die Genauigkeit liegt bei etwa 0,5 s; Auflösung, Bildrate und Farbkorrektur des Schnitts spielen keine Rolle.
+- Hat der Schnitt ein eingebranntes Scoreboard im Stil von `scoreboard.py` (unten links), liest `from-edit` die Punktfolge ab: eine Änderung der oberen Punktzahl ist ein Punkt für oben (T), der unteren für unten (B), beide zugleich ein neuer Satz. Ergebnis ist `<schnitt>.match.json` mit `sets` und `set_scores`, direkt für `--scoreboard` verwendbar (erster Aufschlag und Namen prüfen). Ein Scoreboard an anderer Stelle mit `--score-box x,y,w,h` angeben, ohne Scoreboard `--no-score`.
+- Danach misst `eval` jedes Rohvideo gegen die Labels. Mit mehreren Spielen als Maßstab lassen sich Parameter belastbar einstellen.
+
+Wenn ein Ergebnis nicht passt: Zeitstempel im Original notieren (die Segmentliste von `run`/`segments` zeigt sie), mit `preview --at <Sekunde> --model yolov8n-pose.pt` die Entscheidung an diesem Bild ansehen, dann Glättung, Zonen oder Kniewinkel anpassen und mit `eval` prüfen, dass andere Sätze nicht schlechter werden.
+
+## GPU (NVIDIA)
+
+`analyze` und `run` kennen zwei Optionen:
+
+| Option | Standard | Bedeutung |
+|---|---|---|
+| `--device` | `auto` | Gerät für das Pose-Modell: `auto` nimmt die erste CUDA-GPU, sonst die CPU. Auch `cpu`, `cuda:0`, `cuda:1`. Auf der GPU rechnet das Modell in FP16. |
+| `--hwaccel` | `none` | Hardware-Dekodierung in ffmpeg: `cuda` (NVDEC), unter Windows alternativ `d3d11va`, unter Linux `vaapi`. |
+
+Voraussetzung ist torch mit CUDA statt der CPU-Variante. Für die RTX 5070 Ti (Blackwell) muss es mindestens CUDA 12.8 sein; dieselbe Version funktioniert auch auf der RTX 3070:
+
+```bash
+.venv/bin/pip install --index-url https://download.pytorch.org/whl/cu128 torch torchvision
+```
+
+Prüfen, ob torch die Karte sieht:
+
+```bash
+.venv/bin/python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+```
+
+## Windows
+
+Python 3.10+ von python.org und ffmpeg installieren (das Build von gyan.dev enthält CUDA/NVDEC):
+
+```powershell
+winget install Python.Python.3.12 Gyan.FFmpeg
+```
+
+```powershell
+py -m venv .venv
+```
+
+```powershell
+.venv\Scripts\pip install --index-url https://download.pytorch.org/whl/cu128 torch torchvision
+```
+
+```powershell
+.venv\Scripts\pip install -r requirements.txt
+```
+
+```powershell
+.venv\Scripts\python ttcut.py run D:\Videos\MVI_0813.MP4 D:\Videos\MVI_0814.MP4 -o D:\Videos\spiel.mp4 --hwaccel cuda
+```

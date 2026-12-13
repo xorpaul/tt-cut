@@ -1,0 +1,801 @@
+#!/usr/bin/env python3
+"""Small tkinter front end for ttcut.py.
+
+Start on Windows with start_gui.bat (or: .venv\\Scripts\\pythonw gui.py).
+The window collects videos, match type (league match from a click-tt report,
+Firmenrunde Karlsruhe, tournament / club championship / free game), names,
+results, scoreboard and hardware settings, then runs ttcut.py and shows its
+output. Settings are remembered in ~/.ttcut_gui.json.
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import re
+import signal
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+APP_DIR = Path(__file__).resolve().parent
+SETTINGS = Path.home() / ".ttcut_gui.json"
+
+MATCH_TYPES = {
+    "league": "Rundenspiel (click-tt Spielbericht)",
+    "firmenrunde": "Firmenrunde Karlsruhe",
+    "free": "Turnier / Vereinsmeisterschaft / freies Spiel",
+}
+
+DEFAULTS = {
+    "videos": [],
+    "output": "",
+    "match_type": "league",
+    "report_url": "",
+    "player_filter": "",
+    "report_match": "",
+    "event": "",
+    "game": "",
+    "top": "",
+    "bottom": "",
+    "set_scores": "",
+    "scoreboard": False,
+    "first_server": "top",
+    "best_of": "5",
+    "points": "",
+    "scoreboard_pos": "tl",
+    "scoreboard_width": "0.35",
+    "device": "auto",
+    "hwaccel": "none",
+    "encoder": "libx264",
+    "max_gap": "2.5",
+    "min_len": "1.5",
+    "pre": "0.5",
+    "post": "2.0",
+    "set_gap": "40",
+    "reanalyze": False,
+    "zones": str(APP_DIR / "zones.json"),
+    "keep_clips": False,
+}
+
+
+# --------------------------------------------------------------------------
+# pure logic (testable without a display)
+# --------------------------------------------------------------------------
+
+def title_for(cfg: dict) -> str:
+    parts = [cfg.get("event", "").strip(), cfg.get("game", "").strip()]
+    return ": ".join(p for p in parts if p)
+
+
+def points_lines(text: str) -> list[str]:
+    """One set per line, only T/B and spaces kept; empty lines dropped."""
+    out = []
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip().upper()
+        if line:
+            out.append(line)
+    return out
+
+
+def match_dict(cfg: dict) -> dict:
+    """The match file for ttcut.py --scoreboard."""
+    return {
+        "top": cfg["top"].strip() or "Oben",
+        "bottom": cfg["bottom"].strip() or "Unten",
+        "first_server": cfg["first_server"],
+        "best_of": int(cfg["best_of"]),
+        "title": title_for(cfg),
+        "set_scores": [s.strip() for s in re.split(r"[,;\s]+", cfg["set_scores"]) if s.strip()],
+        "sets": points_lines(cfg["points"]),
+    }
+
+
+def validate(cfg: dict) -> list[str]:
+    errs = []
+    if not cfg["videos"]:
+        errs.append("Keine Videos ausgewählt.")
+    for v in cfg["videos"]:
+        if not Path(v).is_file():
+            errs.append(f"Video nicht gefunden: {v}")
+    if not cfg["output"]:
+        errs.append("Keine Ausgabedatei angegeben.")
+    for key in ("max_gap", "min_len", "pre", "post", "set_gap", "scoreboard_width"):
+        try:
+            float(cfg[key])
+        except ValueError:
+            errs.append(f"Kein gültiger Zahlenwert: {key} = {cfg[key]!r}")
+    for s in match_dict(cfg)["set_scores"]:
+        if not re.fullmatch(r"\d+:\d+", s):
+            errs.append(f"Satzergebnis {s!r} ungültig, erwartet z. B. 11:9")
+    if cfg["scoreboard"]:
+        lines = points_lines(cfg["points"])
+        if not lines:
+            errs.append("Scoreboard: Punktfolge fehlt (eine Zeile pro Satz aus T und B).")
+        for i, line in enumerate(lines, 1):
+            if set(line.replace(" ", "")) - {"T", "B"}:
+                errs.append(f"Scoreboard: Satz {i} enthält andere Zeichen als T und B.")
+    return errs
+
+
+def build_command(cfg: dict, match_file: Path | None, dry_run: bool = False) -> list[str]:
+    """Arguments for ttcut.py run."""
+    args = [sys.executable, "-u", str(APP_DIR / "ttcut.py"), "run", *cfg["videos"],
+            "-o", cfg["output"], "--zones", cfg["zones"],
+            "--device", cfg["device"], "--hwaccel", cfg["hwaccel"],
+            "--max-gap", cfg["max_gap"], "--min-len", cfg["min_len"],
+            "--pre", cfg["pre"], "--post", cfg["post"], "--set-gap", cfg["set_gap"]]
+    title = title_for(cfg)
+    if title:
+        args += ["--title", title]
+    scores = match_dict(cfg)["set_scores"]
+    if scores:
+        args += ["--expect", ",".join(scores)]
+    if cfg["scoreboard"] and match_file:
+        args += ["--scoreboard", str(match_file), "--encoder", cfg["encoder"],
+                 "--scoreboard-pos", cfg["scoreboard_pos"], "--scoreboard-width", cfg["scoreboard_width"]]
+    if cfg["reanalyze"]:
+        args.append("--reanalyze")
+    if cfg["keep_clips"]:
+        args.append("--keep-clips")
+    if dry_run:
+        args.append("--dry-run")
+    args.append("--events")
+    return args
+
+
+EVENT_PREFIX = "@TTCUT "
+
+
+def debug_logs(output: str) -> tuple[Path, Path]:
+    """The debug logs ttcut writes next to the output file."""
+    base = Path(output).with_suffix("")
+    return Path(f"{base}.debug.log"), Path(f"{base}.debug.jsonl")
+
+
+def ai_summary(jsonl: Path) -> str:
+    """The JSON log without the per-keyframe events: small enough to paste
+    into a chat with an AI. The full file (with frames) can be attached."""
+    keep = []
+    for line in jsonl.read_text(encoding="utf-8").splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("event") in ("frame", "progress"):
+            continue
+        keep.append(line)
+    head = ("ttcut debug log (JSON lines, per-keyframe 'frame' and 'progress' events left out; "
+            f"full file: {jsonl.name}). Events: start (args, environment), plan, analyze_start/end, "
+            "set (detected rallies per set, times in seconds of the source video), check (detected rallies "
+            "vs. real set scores), chapters, scoreboard, written, error, end.")
+    return head + "\n" + "\n".join(keep) + "\n"
+
+
+def fmt_eta(sec) -> str:
+    if sec is None:
+        return "?"
+    sec = int(sec)
+    return f"{sec // 3600}:{sec // 60 % 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
+
+
+class ProgressModel:
+    """Turns ttcut events into what the window shows (testable without tk)."""
+
+    def __init__(self, scoreboard: bool, dry_run: bool):
+        self.scoreboard = scoreboard and not dry_run
+        self.dry_run = dry_run
+        self.analysis = True
+        self.overall = 0.0
+        self.step = 0.0
+        self.step_text = ""
+        self.metrics = ""
+        self.live = ""
+        self.sets: dict[int, dict] = {}
+
+    def bounds(self, phase: str) -> tuple[float, float]:
+        a = 0.0 if not self.analysis else (1.0 if self.dry_run else 0.6 if self.scoreboard else 0.9)
+        c = a + (0.05 if self.scoreboard else 1.0 - a)
+        return {"analyze": (0.0, a), "cut": (a, c), "encode": (c, 1.0)}[phase]
+
+    def handle(self, ev: dict) -> None:
+        kind = ev.get("event")
+        if kind == "plan":
+            self.analysis = bool(ev.get("to_analyze"))
+        elif kind == "progress":
+            ph = ev["phase"]
+            lo, hi = self.bounds(ph)
+            if ph == "analyze":
+                frac = ev["frame"] / max(1, ev["frames"])
+                total = ev["done"] / max(1, ev["total"])
+                self.step_text = (f"Analyse Datei {ev['video_no']}/{ev['videos']}: {ev['video']}  "
+                                  f"{ev['frame']}/{ev['frames']} Keyframes")
+                self.metrics = (f"{ev['fps']:.1f} fps   {ev['realtime']:.1f}× Echtzeit   "
+                                f"Restzeit Analyse {fmt_eta(ev.get('eta_s'))}")
+                if "set" in ev:
+                    n = ev["set"]
+                    txt = f"Satz {n}: Ballwechsel {ev['rallies']}"
+                    if "score" in ev:
+                        txt += f"   Stand {ev['score']}   Sätze {ev['games']}"
+                    if "expected" in ev:
+                        txt += f"   (Ergebnis {ev['expected']} = {ev['expected_points']} Punkte)"
+                    self.live = txt
+                    row = self.sets.setdefault(n, {"set": n})
+                    row.update({"video": ev["video"], "rallies": ev["rallies"], "status": "läuft",
+                                "score": ev.get("score", ""), "expected": ev.get("expected", "")})
+                    # earlier sets of the same video are finished
+                    for k in range(n - len(ev.get("sets_in_video", [1])) + 1, n):
+                        if k in self.sets:
+                            self.sets[k]["status"] = "erkannt"
+            elif ph == "cut":
+                frac = ev["done"] / max(1, ev["total"])
+                total = frac
+                self.step_text = f"Schneiden: Clip {ev['done']}/{ev['total']}"
+                self.metrics = f"Restzeit Schnitt {fmt_eta(ev.get('eta_s'))}"
+            else:
+                frac = ev["t"] / ev["duration"] if ev.get("duration") else 0.0
+                total = frac
+                self.step_text = f"Scoreboard einbrennen: {ev['t']:.0f}/{ev['duration']:.0f} s"
+                self.metrics = (f"{ev['fps']:.0f} fps   {ev['realtime']:.2f}× Echtzeit   "
+                                f"Restzeit {fmt_eta(ev.get('eta_s'))}")
+            self.step = min(1.0, frac)
+            self.overall = lo + (hi - lo) * min(1.0, total)
+        elif kind == "set":
+            row = self.sets.setdefault(ev["set"], {"set": ev["set"]})
+            row.update({"video": ev["video"], "rallies": ev["rallies"], "status": "erkannt",
+                        "time": f"{fmt_eta(ev['start'])}–{fmt_eta(ev['end'])}" if ev.get("start") is not None else "",
+                        "expected": ev.get("expected", ""), "score": ev.get("score", "")})
+            if "diff" in ev:
+                row["diff"] = ev["diff"]
+        elif kind == "check":
+            for r in ev["sets"]:
+                row = self.sets.setdefault(r["set"], {"set": r["set"], "video": "-", "rallies": "-"})
+                row["expected"] = r["expected"] or ""
+                row["diff"] = r["diff"]
+                row["status"] = "ok" if r["note"] == "ok" else ("fehlt im Video" if r["detected"] is None
+                                                                else "prüfen")
+        elif kind == "written":
+            self.overall, self.step = 1.0, 1.0
+            self.step_text = f"Fertig: {ev['output']}"
+            if ev.get("bytes"):
+                self.metrics = f"{ev['bytes'] / 1e9:.2f} GB"
+        elif kind == "end" and self.dry_run:
+            self.overall, self.step = 1.0, 1.0
+            self.step_text = "Prüfung fertig"
+
+
+def detect_gpu() -> dict:
+    """Best settings for this machine: CUDA for the model if torch sees a GPU,
+    NVDEC/NVENC if ffmpeg offers them."""
+    found = {"device": "cpu", "hwaccel": "none", "encoder": "libx264", "info": []}
+    flags = {"creationflags": 0x08000000} if os.name == "nt" else {}   # CREATE_NO_WINDOW
+    try:
+        out = subprocess.run([sys.executable, "-c",
+                              "import torch;print(torch.cuda.is_available() and torch.cuda.get_device_name(0) or '')"],
+                             capture_output=True, text=True, timeout=60, **flags).stdout.strip()
+        if out:
+            found["device"] = "cuda:0"
+            found["info"].append(f"GPU: {out}")
+        else:
+            found["info"].append("torch sieht keine CUDA-GPU (CPU-Version von torch installiert?)")
+    except Exception as e:  # noqa: BLE001
+        found["info"].append(f"torch-Prüfung fehlgeschlagen: {e}")
+    try:
+        hw = subprocess.run(["ffmpeg", "-hide_banner", "-hwaccels"], capture_output=True, text=True,
+                            timeout=30, **flags).stdout
+        enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True,
+                             timeout=30, **flags).stdout
+        if "cuda" in hw.split():
+            found["hwaccel"] = "cuda"
+        if "h264_nvenc" in enc:
+            found["encoder"] = "h264_nvenc"
+        found["info"].append(f"ffmpeg: Dekodierung {found['hwaccel']}, Kodierung {found['encoder']}")
+    except FileNotFoundError:
+        found["info"].append("ffmpeg nicht gefunden: bitte installieren (winget install Gyan.FFmpeg)")
+    return found
+
+
+def load_settings() -> dict:
+    cfg = dict(DEFAULTS)
+    try:
+        cfg.update(json.loads(SETTINGS.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_settings(cfg: dict) -> None:
+    try:
+        SETTINGS.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+# --------------------------------------------------------------------------
+# window
+# --------------------------------------------------------------------------
+
+def main() -> None:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+    from tkinter.scrolledtext import ScrolledText
+
+    import report
+
+    cfg = load_settings()
+    root = tk.Tk()
+    root.title("ttcut – Tischtennis-Ballwechsel schneiden")
+    root.geometry("1100x900")
+
+    v = {k: (tk.BooleanVar(value=val) if isinstance(val, bool) else tk.StringVar(value=str(val)))
+         for k, val in cfg.items() if k not in ("videos", "points")}
+    state = {"proc": None, "report": None, "matches": []}
+    q: queue.Queue = queue.Queue()
+
+    def current() -> dict:
+        c = {k: var.get() for k, var in v.items()}
+        c["videos"] = list(videos.get(0, "end"))
+        c["points"] = points.get("1.0", "end")
+        return c
+
+    # ---- layout: left settings, right log
+    paned = ttk.PanedWindow(root, orient="horizontal")
+    paned.pack(fill="both", expand=True)
+    left = ttk.Frame(paned, padding=6)
+    right = ttk.Frame(paned, padding=6)
+    paned.add(left, weight=3)
+    paned.add(right, weight=2)
+
+    # videos
+    fv = ttk.LabelFrame(left, text="Videos (in Aufnahme-Reihenfolge)", padding=6)
+    fv.pack(fill="x")
+    videos = tk.Listbox(fv, height=5, selectmode="extended")
+    videos.grid(row=0, column=0, rowspan=4, sticky="nsew")
+    fv.columnconfigure(0, weight=1)
+    for p in cfg["videos"]:
+        videos.insert("end", p)
+
+    def add_videos():
+        files = filedialog.askopenfilenames(title="Videos wählen",
+                                            filetypes=[("Videos", "*.mp4 *.MP4 *.mov *.MOV"), ("Alle", "*.*")])
+        for f in files:
+            videos.insert("end", f)
+        if files and not v["output"].get():
+            v["output"].set(str(Path(files[0]).with_name("schnitt.mp4")))
+
+    def remove_videos():
+        for i in reversed(videos.curselection()):
+            videos.delete(i)
+
+    def move(delta):
+        sel = list(videos.curselection())
+        if len(sel) != 1:
+            return
+        i, j = sel[0], sel[0] + delta
+        if 0 <= j < videos.size():
+            item = videos.get(i)
+            videos.delete(i)
+            videos.insert(j, item)
+            videos.selection_set(j)
+
+    ttk.Button(fv, text="Hinzufügen…", command=add_videos).grid(row=0, column=1, sticky="ew", padx=4)
+    ttk.Button(fv, text="Entfernen", command=remove_videos).grid(row=1, column=1, sticky="ew", padx=4)
+    ttk.Button(fv, text="▲", command=lambda: move(-1)).grid(row=2, column=1, sticky="ew", padx=4)
+    ttk.Button(fv, text="▼", command=lambda: move(1)).grid(row=3, column=1, sticky="ew", padx=4)
+
+    fo = ttk.Frame(fv)
+    fo.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+    ttk.Label(fo, text="Ausgabe:").pack(side="left")
+    ttk.Entry(fo, textvariable=v["output"]).pack(side="left", fill="x", expand=True, padx=4)
+    ttk.Button(fo, text="…", width=3, command=lambda: v["output"].set(
+        filedialog.asksaveasfilename(defaultextension=".mp4", filetypes=[("MP4", "*.mp4")]) or v["output"].get())
+    ).pack(side="left")
+
+    # match type
+    fm = ttk.LabelFrame(left, text="Spiel", padding=6)
+    fm.pack(fill="x", pady=6)
+    for i, (key, label) in enumerate(MATCH_TYPES.items()):
+        ttk.Radiobutton(fm, text=label, value=key, variable=v["match_type"],
+                        command=lambda: show_type()).grid(row=0, column=i, sticky="w", padx=(0, 10))
+
+    league = ttk.Frame(fm)
+    ttk.Label(league, text="Spielbericht-URL:").grid(row=0, column=0, sticky="w")
+    ttk.Entry(league, textvariable=v["report_url"]).grid(row=0, column=1, columnspan=3, sticky="ew", padx=4)
+    ttk.Label(league, text="Spieler (Filter):").grid(row=1, column=0, sticky="w")
+    ttk.Entry(league, textvariable=v["player_filter"], width=24).grid(row=1, column=1, sticky="w", padx=4)
+    ttk.Button(league, text="Spielbericht laden", command=lambda: load_report()).grid(row=1, column=2, sticky="w")
+    ttk.Label(league, text="Spiel:").grid(row=2, column=0, sticky="w")
+    match_box = ttk.Combobox(league, textvariable=v["report_match"], state="readonly")
+    match_box.grid(row=2, column=1, columnspan=3, sticky="ew", padx=4, pady=2)
+    swap = tk.BooleanVar(value=False)
+    ttk.Checkbutton(league, text="Gast oben im Scoreboard", variable=swap,
+                    command=lambda: apply_match()).grid(row=3, column=1, sticky="w")
+    league.columnconfigure(1, weight=1)
+
+    other = ttk.Frame(fm)
+    ttk.Label(other, text="Veranstaltung:").grid(row=0, column=0, sticky="w")
+    ttk.Entry(other, textvariable=v["event"]).grid(row=0, column=1, sticky="ew", padx=4)
+    ttk.Label(other, text="Runde / Spiel:").grid(row=1, column=0, sticky="w")
+    ttk.Entry(other, textvariable=v["game"]).grid(row=1, column=1, sticky="ew", padx=4)
+    other.columnconfigure(1, weight=1)
+
+    common = ttk.Frame(fm)
+    common.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+    ttk.Label(common, text="Spieler oben:").grid(row=0, column=0, sticky="w")
+    ttk.Entry(common, textvariable=v["top"]).grid(row=0, column=1, sticky="ew", padx=4)
+    ttk.Label(common, text="Spieler unten:").grid(row=1, column=0, sticky="w")
+    ttk.Entry(common, textvariable=v["bottom"]).grid(row=1, column=1, sticky="ew", padx=4)
+    ttk.Label(common, text="Satzergebnisse (oben:unten):").grid(row=2, column=0, sticky="w")
+    ttk.Entry(common, textvariable=v["set_scores"]).grid(row=2, column=1, sticky="ew", padx=4)
+    ttk.Label(common, text="z. B. 9:11, 10:12, 11:9 – optional, dient zur Kontrolle der Erkennung; "
+                           "Doppel: \"Name A / Name B\"", foreground="gray").grid(row=3, column=1, sticky="w")
+    common.columnconfigure(1, weight=1)
+    fm.columnconfigure(2, weight=1)
+
+    def show_type():
+        t = v["match_type"].get()
+        league.grid_forget()
+        other.grid_forget()
+        if t == "league":
+            league.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        else:
+            other.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+            if t == "firmenrunde" and not v["event"].get():
+                v["event"].set("Firmenrunde Karlsruhe")
+
+    def load_report():
+        url = v["report_url"].get().strip()
+        if not url:
+            messagebox.showwarning("Spielbericht", "Bitte die URL des click-tt-Spielberichts eintragen.")
+            return
+        log(f"Lade Spielbericht {url}")
+
+        def work():
+            try:
+                q.put(("report", report.fetch(url)))
+            except Exception as e:  # noqa: BLE001
+                q.put(("error", f"Spielbericht konnte nicht geladen werden: {e}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_report(rep):
+        state["report"] = rep
+        flt = v["player_filter"].get().strip()
+        ms = rep.for_player(flt) if flt else rep.matches
+        if not ms:
+            ms = rep.matches
+            log(f"Kein Spiel mit '{flt}' gefunden, zeige alle.")
+        state["matches"] = ms
+        match_box["values"] = [m.describe() for m in ms]
+        # preselect: the doubles if there is one (videos of doubles), else the first
+        idx = next((i for i, m in enumerate(ms) if m.doubles), 0)
+        match_box.current(idx)
+        log(f"{rep.date} {rep.league}: {rep.home_team} - {rep.away_team}, {len(rep.matches)} Spiele")
+        apply_match()
+
+    def apply_match(*_):
+        rep = state["report"]
+        i = match_box.current()
+        if rep is None or i < 0:
+            return
+        m = state["matches"][i]
+        top, bottom = " / ".join(m.home), " / ".join(m.away)
+        scores = [(h, a) for h, a in m.sets]
+        if swap.get():
+            top, bottom = bottom, top
+            scores = [(a, h) for h, a in scores]
+        v["top"].set(top)
+        v["bottom"].set(bottom)
+        v["set_scores"].set(", ".join(f"{a}:{b}" for a, b in scores))
+        v["event"].set(f"{rep.home_team} - {rep.away_team}".strip(" -"))
+        v["game"].set(m.label)
+
+    match_box.bind("<<ComboboxSelected>>", apply_match)
+
+    # scoreboard
+    fs = ttk.LabelFrame(left, text="Scoreboard einbrennen (kodiert neu)", padding=6)
+    fs.pack(fill="x")
+    ttk.Checkbutton(fs, text="aktiv", variable=v["scoreboard"]).grid(row=0, column=0, sticky="w")
+    ttk.Label(fs, text="Erster Aufschlag:").grid(row=0, column=1, sticky="e")
+    ttk.Combobox(fs, textvariable=v["first_server"], values=["top", "bottom"], width=8,
+                 state="readonly").grid(row=0, column=2, sticky="w", padx=4)
+    ttk.Label(fs, text="Best of:").grid(row=0, column=3, sticky="e")
+    ttk.Combobox(fs, textvariable=v["best_of"], values=["3", "5", "7"], width=4,
+                 state="readonly").grid(row=0, column=4, sticky="w", padx=4)
+    ttk.Label(fs, text="Position:").grid(row=0, column=5, sticky="e")
+    ttk.Combobox(fs, textvariable=v["scoreboard_pos"], values=["tl", "tr", "bl", "br"], width=4,
+                 state="readonly").grid(row=0, column=6, sticky="w", padx=4)
+    ttk.Label(fs, text="Punktfolge, eine Zeile pro Satz: T = oben gewinnt den Ballwechsel, B = unten").grid(
+        row=1, column=0, columnspan=7, sticky="w", pady=(6, 0))
+    points = tk.Text(fs, height=5, font=("Consolas", 10))
+    points.grid(row=2, column=0, columnspan=7, sticky="ew")
+    points.insert("1.0", cfg.get("points", ""))
+    fs.columnconfigure(6, weight=1)
+
+    # hardware + advanced
+    fh = ttk.LabelFrame(left, text="Hardware", padding=6)
+    fh.pack(fill="x", pady=6)
+    ttk.Label(fh, text="Erkennung:").grid(row=0, column=0, sticky="w")
+    ttk.Combobox(fh, textvariable=v["device"], values=["auto", "cpu", "cuda:0", "cuda:1"], width=8).grid(
+        row=0, column=1, sticky="w", padx=4)
+    ttk.Label(fh, text="Dekodierung:").grid(row=0, column=2, sticky="w")
+    ttk.Combobox(fh, textvariable=v["hwaccel"], values=["none", "cuda", "d3d11va", "auto"], width=8).grid(
+        row=0, column=3, sticky="w", padx=4)
+    ttk.Label(fh, text="Kodierung:").grid(row=0, column=4, sticky="w")
+    ttk.Combobox(fh, textvariable=v["encoder"], values=["libx264", "h264_nvenc", "hevc_nvenc"], width=11).grid(
+        row=0, column=5, sticky="w", padx=4)
+
+    def gpu_detect():
+        log("Suche GPU …")
+
+        def work():
+            q.put(("gpu", detect_gpu()))
+        threading.Thread(target=work, daemon=True).start()
+    ttk.Button(fh, text="GPU erkennen", command=gpu_detect).grid(row=0, column=6, padx=4)
+
+    fa = ttk.LabelFrame(left, text="Erweitert", padding=6)
+    fa.pack(fill="x")
+    fields = [("max_gap", "Lücke zusammenführen (s)"), ("min_len", "Mindestlänge (s)"),
+              ("pre", "Puffer vorher (s)"), ("post", "Puffer nachher (s)"), ("set_gap", "Satzpause ab (s)")]
+    for i, (key, label) in enumerate(fields):
+        ttk.Label(fa, text=label).grid(row=i // 3, column=(i % 3) * 2, sticky="w")
+        ttk.Entry(fa, textvariable=v[key], width=6).grid(row=i // 3, column=(i % 3) * 2 + 1, sticky="w", padx=4)
+    ttk.Checkbutton(fa, text="neu analysieren", variable=v["reanalyze"]).grid(row=1, column=4, sticky="w")
+    ttk.Checkbutton(fa, text="Teilclips behalten", variable=v["keep_clips"]).grid(row=1, column=5, sticky="w")
+    ttk.Label(fa, text="Zonen:").grid(row=2, column=0, sticky="w")
+    ttk.Entry(fa, textvariable=v["zones"]).grid(row=2, column=1, columnspan=5, sticky="ew", padx=4)
+
+    # actions
+    fb = ttk.Frame(left)
+    fb.pack(fill="x", pady=8)
+    run_btn = ttk.Button(fb, text="Analysieren + Schneiden", command=lambda: start(False))
+    run_btn.pack(side="left")
+    check_btn = ttk.Button(fb, text="Nur prüfen", command=lambda: start(True))
+    check_btn.pack(side="left", padx=6)
+    stop_btn = ttk.Button(fb, text="Abbrechen", command=lambda: stop(), state="disabled")
+    stop_btn.pack(side="left")
+    ttk.Button(fb, text="Ausgabeordner öffnen", command=lambda: open_folder()).pack(side="right")
+
+    # progress
+    fp = ttk.LabelFrame(right, text="Fortschritt", padding=6)
+    fp.pack(fill="x")
+    ttk.Label(fp, text="Gesamt").grid(row=0, column=0, sticky="w")
+    bar_all = ttk.Progressbar(fp, maximum=1000)
+    bar_all.grid(row=0, column=1, sticky="ew", padx=4)
+    pct_all = ttk.Label(fp, text="", width=6)
+    pct_all.grid(row=0, column=2)
+    ttk.Label(fp, text="Schritt").grid(row=1, column=0, sticky="w")
+    bar_step = ttk.Progressbar(fp, maximum=1000)
+    bar_step.grid(row=1, column=1, sticky="ew", padx=4)
+    pct_step = ttk.Label(fp, text="", width=6)
+    pct_step.grid(row=1, column=2)
+    status = ttk.Label(fp, text="bereit", anchor="w")
+    status.grid(row=2, column=0, columnspan=3, sticky="ew")
+    metrics = ttk.Label(fp, text="", anchor="w", foreground="gray25")
+    metrics.grid(row=3, column=0, columnspan=3, sticky="ew")
+    live = ttk.Label(fp, text="", anchor="w", font=("Segoe UI", 11, "bold"))
+    live.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+    fp.columnconfigure(1, weight=1)
+
+    cols = [("set", "Satz", 40), ("video", "Datei", 110), ("rallies", "Ballw.", 55), ("expected", "Ergebnis", 70),
+            ("diff", "Abw.", 45), ("score", "Stand", 55), ("time", "Zeit im Video", 100), ("status", "Status", 90)]
+    table = ttk.Treeview(right, columns=[c[0] for c in cols], show="headings", height=6)
+    for key, label, w in cols:
+        table.heading(key, text=label)
+        table.column(key, width=w, anchor="center", stretch=key == "video")
+    table.tag_configure("bad", foreground="#b00000")
+    table.tag_configure("ok", foreground="#006000")
+    table.tag_configure("run", foreground="#0050a0")
+    table.pack(fill="x", pady=6)
+
+    fl = ttk.Frame(right)
+    fl.pack(fill="x")
+    ttk.Label(fl, text="Debug-Log:").pack(side="left")
+    ttk.Button(fl, text="für Menschen öffnen", command=lambda: open_log(0)).pack(side="left", padx=4)
+    ttk.Button(fl, text="JSON öffnen", command=lambda: open_log(1)).pack(side="left")
+    ttk.Button(fl, text="KI-Zusammenfassung kopieren", command=lambda: copy_ai()).pack(side="left", padx=4)
+
+    # log
+    logbox = ScrolledText(right, font=("Consolas", 9), state="disabled", wrap="none")
+    logbox.pack(fill="both", expand=True, pady=(6, 0))
+    state["model"] = None
+
+    def show_progress():
+        m = state["model"]
+        bar_all["value"] = m.overall * 1000
+        bar_step["value"] = m.step * 1000
+        pct_all.configure(text=f"{m.overall * 100:.0f} %")
+        pct_step.configure(text=f"{m.step * 100:.0f} %")
+        if m.step_text:
+            status.configure(text=m.step_text)
+        metrics.configure(text=m.metrics)
+        live.configure(text=m.live)
+        for n in sorted(m.sets):
+            r = m.sets[n]
+            diff = r.get("diff")
+            vals = [n, r.get("video", ""), r.get("rallies", ""), r.get("expected", ""),
+                    "" if diff is None else f"{diff:+d}", r.get("score", ""), r.get("time", ""),
+                    r.get("status", "")]
+            tag = "run" if r.get("status") == "läuft" else "ok" if r.get("status") == "ok" else \
+                "bad" if (diff not in (None, 0) or r.get("status") in ("prüfen", "fehlt im Video")) else ""
+            iid = f"set{n}"
+            if table.exists(iid):
+                table.item(iid, values=vals, tags=(tag,))
+            else:
+                table.insert("", "end", iid=iid, values=vals, tags=(tag,))
+
+    def open_log(which: int):
+        path = debug_logs(v["output"].get())[which]
+        if not path.exists():
+            messagebox.showinfo("Debug-Log", f"{path} gibt es noch nicht (wird beim Lauf geschrieben).")
+            return
+        if os.name == "nt":
+            os.startfile(path)  # noqa: S606
+        else:
+            subprocess.Popen(["xdg-open", str(path)])
+
+    def copy_ai():
+        path = debug_logs(v["output"].get())[1]
+        if not path.exists():
+            messagebox.showinfo("Debug-Log", f"{path} gibt es noch nicht (wird beim Lauf geschrieben).")
+            return
+        text = ai_summary(path)
+        root.clipboard_clear()
+        root.clipboard_append(text)
+        log(f"KI-Zusammenfassung ({len(text) // 1024} KB) in die Zwischenablage kopiert; "
+            f"die vollständige Datei mit allen Keyframes: {path}")
+
+    def log(text: str):
+        logbox.configure(state="normal")
+        logbox.insert("end", text + "\n")
+        logbox.see("end")
+        logbox.configure(state="disabled")
+
+    def set_running(on: bool):
+        run_btn.configure(state="disabled" if on else "normal")
+        check_btn.configure(state="disabled" if on else "normal")
+        stop_btn.configure(state="normal" if on else "disabled")
+
+    def start(dry_run: bool):
+        c = current()
+        errs = validate(c)
+        if errs:
+            messagebox.showerror("Eingaben prüfen", "\n".join(errs))
+            return
+        save_settings(c)
+        match_file = None
+        if c["scoreboard"]:
+            match_file = Path(c["output"]).with_suffix(".match.json")
+            match_file.write_text(json.dumps(match_dict(c), indent=2, ensure_ascii=False), encoding="utf-8")
+            log(f"Match-Datei: {match_file}")
+        cmd = build_command(c, match_file, dry_run)
+        log("> " + subprocess.list2cmdline(cmd[2:]))
+        kw = {"cwd": APP_DIR, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
+        if os.name == "nt":
+            kw["creationflags"] = 0x08000000 | 0x00000200   # no window, new process group
+        else:
+            kw["start_new_session"] = True
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        try:
+            proc = subprocess.Popen(cmd, env=env, **kw)
+        except OSError as e:
+            messagebox.showerror("Start fehlgeschlagen", str(e))
+            return
+        state["proc"] = proc
+        state["model"] = ProgressModel(c["scoreboard"], dry_run)
+        table.delete(*table.get_children())
+        show_progress()
+        set_running(True)
+        status.configure(text="läuft …")
+
+        def reader():
+            buf = b""
+            while True:
+                ch = proc.stdout.read(1)
+                if not ch:
+                    break
+                if ch in (b"\n", b"\r"):
+                    text = buf.decode("utf-8", errors="replace")
+                    buf = b""
+                    if text.startswith(EVENT_PREFIX):
+                        try:
+                            q.put(("event", json.loads(text[len(EVENT_PREFIX):])))
+                        except ValueError:
+                            q.put(("line", text))
+                    elif text.strip():
+                        q.put(("line" if ch == b"\n" else "progress", text))
+                else:
+                    buf += ch
+            if buf.strip():
+                q.put(("line", buf.decode("utf-8", errors="replace")))
+            q.put(("done", proc.wait()))
+        threading.Thread(target=reader, daemon=True).start()
+
+    def stop():
+        proc = state["proc"]
+        if not proc or proc.poll() is not None:
+            return
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True,
+                           creationflags=0x08000000)
+        else:
+            os.killpg(proc.pid, signal.SIGTERM)
+        log("abgebrochen")
+
+    def open_folder():
+        out = v["output"].get()
+        folder = Path(out).parent if out else APP_DIR
+        if os.name == "nt":
+            os.startfile(folder)  # noqa: S606 - opens Explorer
+        else:
+            subprocess.Popen(["xdg-open", str(folder)])
+
+    def poll():
+        try:
+            while True:
+                kind, data = q.get_nowait()
+                if kind == "line":
+                    log(data)
+                elif kind == "progress":
+                    pass        # the same information comes as events
+                elif kind == "event":
+                    m = state["model"]
+                    if m:
+                        m.handle(data)
+                        if data.get("event") != "progress" or time_ok():
+                            show_progress()
+                    if data.get("event") == "error":
+                        log("FEHLER: " + data.get("message", ""))
+                    elif data.get("event") == "end" and data.get("log_human"):
+                        log(f"Debug-Logs: {data['log_human']}  |  {data['log_json']}")
+                elif kind == "done":
+                    state["proc"] = None
+                    set_running(False)
+                    if state["model"]:
+                        show_progress()
+                    status.configure(text=(state["model"] and state["model"].step_text or "fertig") if data == 0
+                                     else f"beendet mit Fehler {data}")
+                    log(f"--- fertig (Code {data}) ---")
+                elif kind == "report":
+                    show_report(data)
+                elif kind == "gpu":
+                    for line in data["info"]:
+                        log(line)
+                    v["device"].set(data["device"])
+                    v["hwaccel"].set(data["hwaccel"])
+                    v["encoder"].set(data["encoder"])
+                elif kind == "error":
+                    log(data)
+                    messagebox.showerror("Fehler", data)
+        except queue.Empty:
+            pass
+        root.after(100, poll)
+
+    last_draw = [0.0]
+
+    def time_ok() -> bool:
+        import time
+        now = time.monotonic()
+        if now - last_draw[0] >= 0.25:
+            last_draw[0] = now
+            return True
+        return False
+
+    def on_close():
+        save_settings(current())
+        if state["proc"] and state["proc"].poll() is None:
+            if not messagebox.askyesno("Beenden", "Es läuft noch ein Vorgang. Abbrechen und beenden?"):
+                return
+            stop()
+        root.destroy()
+
+    show_type()
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    root.after(100, poll)
+    if not SETTINGS.exists():
+        gpu_detect()
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
