@@ -57,6 +57,9 @@ All notable changes to this project are documented in this file. The format is b
 - `run` and `cut` keep everything after the last rally of the last video, e.g. the handshake (`--trim-end` or the GUI checkbox turns it off).
 - GUI: "Puffer oben auch mit Modell verwenden" passes the padding fields together with a detector.
 - `preview --detector` shows the zones stored in a detector; without `--at` the frame is taken from the middle of the video.
+- `points.py`, `ttcut.py points` and `--guess-points`: works out the score without a scoreboard in the picture from the serving side of every rally, the changes of ends (jerseys, also in doubles) and the rules; finds let serves and missed rallies, compares the change of ends at 5 points in the deciding set with the calculated score, divides blocks with several rallies (players who go on quickly) where a serve is seen, without changing the cut, and lists what does not add up, also a reported result that does not match the video. Who won a rally is only a guess.
+- Review: shows the guessed score and winner of every rally, key `G` gives the point to the other player; hints at blocks in which several serves are seen. GUI: checkbox to guess the points, off by default.
+- GUI: percent and remaining time of analysis, cutting, burning in and the YouTube upload in the window title, so they can be seen in the taskbar.
 
 ### Changed
 
@@ -68,4 +71,5 @@ All notable changes to this project are documented in this file. The format is b
 ### Fixed
 
 - `segments --expect` crashed.
+- `from-edit` could not read the burnt-in scoreboard of 1080p videos (odd crop size).
 - An analysis without decoded frames stops with a message instead of a traceback.

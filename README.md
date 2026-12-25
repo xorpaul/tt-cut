@@ -85,7 +85,7 @@ Alles in einem Schritt, mehrere Sätze werden zu einem Video zusammengefügt:
 
 ## Sätze und Kapitel
 
-Pausen länger als `--set-gap` trennen die Sätze, auch wenn mehrere Sätze in einer Datei stehen. Die Sätze werden über alle Eingabedateien durchnummeriert und im Ergebnis-Video als Kapitel „Satz 1“, „Satz 2“ … gespeichert (VLC: Wiedergabe → Kapitel). Seitenwechsel stören nicht, weil die Zonen an den Tischseiten hängen, nicht an den Spielern. Den Spielstand kennt das Skript nicht: dafür müsste es wissen, wer einen Punkt gewinnt.
+Pausen länger als `--set-gap` trennen die Sätze, auch wenn mehrere Sätze in einer Datei stehen. Die Sätze werden über alle Eingabedateien durchnummeriert und im Ergebnis-Video als Kapitel „Satz 1“, „Satz 2“ … gespeichert (VLC: Wiedergabe → Kapitel). Seitenwechsel stören nicht, weil die Zonen an den Tischseiten hängen, nicht an den Spielern. Den Spielstand liest ttcut von der Anzeigetafel der Halle oder schätzt ihn, siehe [Spielstand ohne Anzeigetafel](#spielstand-ohne-anzeigetafel).
 
 ## YouTube
 
@@ -131,6 +131,35 @@ Das Einbrennen kodiert das Video neu. Auf der CPU (`libx264`) dauert das in 4K e
 | `--logo-height` | 0,15 | Höhe als Anteil der Videohöhe |
 | `--logo-pos` | `br` | Ecke des Logos, nicht dieselbe wie beim Scoreboard |
 | `--font` / `--font-bold` | Helvetica-ähnliche Systemschrift | eigene Schriftdateien, z. B. `fonts/Helvetica-Bold.ttf` aus dem Scoreboard-Repo |
+
+## Spielstand ohne Anzeigetafel
+
+```bash
+.venv/bin/python ttcut.py points MVI_1158.MP4 MVI_1159.MP4 MVI_1160.MP4 MVI_1161.MP4 MVI_1162.MP4 --detector detector.seitlich.json --expect 11:8,11:8,5:11,4:11,11:8 --first-server top
+```
+
+`points.py` sucht den Spielverlauf, der den Regeln folgt und am besten zu dem passt, was im Bild zu sehen ist:
+
+- **Aufschlag:** von welcher Tischseite jeder Ballwechsel beginnt (Körperhaltung). Die Reihenfolge ist durch die Regeln festgelegt; eine Netzangabe, ein Fehlalarm oder ein fehlender Ballwechsel verschiebt sie und fällt dadurch auf.
+- **Seitenwechsel:** welche Trikots auf welcher Seite stehen, auch im Doppel. Sie teilen das Spiel in Sätze ein. Im Entscheidungssatz wird der Wechsel bei 5 Punkten mit dem Stand verglichen, der ohne ihn berechnet wurde.
+- **Ballwechsel:** ein Block im Schnitt kann mehrere Punkte enthalten, wenn schnell weitergespielt wird. Für den Spielstand teilt ttcut das Spiel an jeder kurzen Pause; ein Modell sagt, ob dort aufgeschlagen wird, die Regeln entscheiden. Der Schnitt selbst ändert sich dadurch nicht. Von Hand geprüfte Ballwechsel bleiben, wie sie sind; stecken in einem Block wahrscheinlich mehrere, steht das in „Schnitt prüfen…“ als Hinweis. Er findet nicht alle, dafür kam bei 284 richtig geteilten Ballwechseln kein falscher.
+- **Gewinner:** wer einen Ballwechsel gewonnen hat, ist nur geschätzt (Haltung nach dem Ballwechsel), richtig in etwa zwei von drei Fällen. Ohne Satzergebnisse ist auch geraten, wer die Sätze gewonnen hat. Deshalb den Spielbericht laden oder `--expect` angeben. Mit Ergebnis richtet sich die Zahl der Punkte vor allem danach; sieht es im Video deutlich anders aus, warnt ttcut.
+
+Zum Einbrennen `--guess-points` bei `cut` / `run`, in der GUI „Ohne Anzeigetafel: Punkte … schätzen“. Punktfolge und gelesene Anzeigetafel haben Vorrang. In „Schnitt prüfen…“ steht dann über jedem Ballwechsel der Stand und der Gewinner, `?` ist unsicher; `G` gibt den Punkt dem anderen, danach wird neu gerechnet (`<video>.ttcut.winners.json`).
+
+Gemessen an 15 Sätzen aus vier Spielen (drei Einzel, ein Doppel), die Modelle jeweils ohne das gemessene Spiel gelernt. Die Rechnung selbst wurde an denselben Spielen entwickelt. Der einzige Test an einem ganz neuen Spiel (mit dem Stand davor) ergab automatisch 1 von 3 Sätzen, mit geprüften Ballwechseln 3 von 3:
+
+| Ballwechsel | Satzergebnisse | Zahl der Punkte richtig |
+|---|---|---|
+| in „Schnitt prüfen…“ geprüft | ohne | 15 von 15 Sätzen |
+| automatisch | ohne | 11 von 15, sonst 1 bis 2 Punkte daneben. Diese 4 hatten eine Warnung, 7 der richtigen aber auch |
+| automatisch | mit | 12 von 12 (richtet sich nach dem Ergebnis; für das Doppel gibt es keines) |
+
+- Ein falsch eingetragenes Satzergebnis fiel in 22 von 23 Versuchen auf, wenn es 2 oder 4 Punkte daneben lag, bei nur einem Punkt in 5 von 16.
+- Mit je einem absichtlich gelöschten, geteilten oder verschmolzenen Ballwechsel (144 Versuche, ohne Satzergebnisse) kam in 117 die richtige Zahl heraus, in 22 eine falsche mit Warnung, in 5 eine falsche ohne Warnung.
+- Gewinner der Ballwechsel (zwei Einzel, 138 Punkte, automatisch erkannt, mit Satzergebnis): 92 richtig. Raten mit bekanntem Satzergebnis käme auf gut die Hälfte. Der angezeigte Stand lag je Satz im Mittel 0,5 bis 1,3 Punkte daneben. Wer es genau haben will, korrigiert mit `G`.
+
+Doppel und andere Kamerapositionen sind weniger sicher: das Aufschlagmodell kennt nur ein Doppel (andere Kameraposition) und drei Einzel von der Seite.
 
 ## Ergebnisse messen und verbessern
 

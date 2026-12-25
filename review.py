@@ -206,6 +206,53 @@ class Boards:
                             print(f"{it['name']}: scoreboard not saved: {e}", file=sys.stderr)
 
 
+class Guesser:
+    """Works out the score (points.py) in the background, again after every
+    correction. `solve` gets the rallies of all videos."""
+
+    def __init__(self, items: list[dict], solve):
+        self.items, self.solve = items, solve
+        self.state: dict = {"status": "wird berechnet"} if solve else {}
+        self.wake = threading.Event()
+        if solve:
+            self.wake.set()
+            threading.Thread(target=self.work, daemon=True).start()
+
+    def again(self) -> None:
+        if self.solve:
+            self.state = {**self.state, "status": "wird berechnet"}
+            self.wake.set()
+
+    def fix(self, i: int, t: float, side: str | None) -> None:
+        """The winner of the rally at t, None: guess again."""
+        from points import read_winners, write_winners
+        if side not in ("near", "far", None):
+            raise ValueError("side")
+        r = next((r for r in self.items[i]["rallies"] if r[0] <= t <= r[1]), None)
+        if r is None:
+            raise ValueError("hier ist kein Ballwechsel")
+        w = {k: s for k, s in read_winners(self.items[i]["path"]).items() if not r[0] <= k <= r[1]}
+        if side:
+            w[round((r[0] + r[1]) / 2, 2)] = side
+        write_winners(self.items[i]["path"], w)
+        self.again()
+
+    def work(self) -> None:
+        while True:
+            self.wake.wait()
+            self.wake.clear()
+            try:
+                g = self.solve([list(it["rallies"]) for it in self.items])
+                new = {"status": "", "named": bool(g["sets"] and g["sets"][0]["seq"]), "notes": g["notes"], "sets": [
+                    {"video": next(k for k, it in enumerate(self.items) if str(it["path"]) == q["video"]),
+                     "score": q["score"], "set_no": q["set_no"], "points": q["points"]} for q in g["sets"]]}
+            except (Exception, SystemExit) as e:  # noqa: BLE001 - the review works without it
+                print(f"score not worked out: {e}", file=sys.stderr)
+                new = {"status": f"nicht berechnet: {e}"}
+            if not self.wake.is_set():
+                self.state = new
+
+
 def clean_quad(raw) -> list[list[float]]:
     q = [[float(x), float(y)] for x, y in raw]
     if len(q) != 4 or not all(0 <= c <= 1 for p in q for c in p):
@@ -231,12 +278,13 @@ def clean_rallies(raw, duration: float) -> list[tuple[float, float, bool]]:
 
 
 def serve(items: list[dict], save, hwaccel: list[str], open_browser: bool = True, port: int = 0,
-          find_board: bool = False) -> str:
+          find_board: bool = False, solve=None) -> str:
     """Run the page until the user is finished; returns 'cut' or 'close'.
     save(index, rallies, done) stores the corrections of one video."""
     token = secrets.token_urlsafe(16)
     proxies = Proxies(items, hwaccel)
     boards = Boards(items, proxies, find_board)
+    guesser = Guesser(items, solve)
     result = {"action": "close"}
     lock = threading.Lock()
 
@@ -279,7 +327,7 @@ def serve(items: list[dict], save, hwaccel: list[str], open_browser: bool = True
                 if want.isdigit() and int(want) < len(items):
                     proxies.wanted = int(want)
                 self.json({"progress": proxies.progress, "errors": proxies.errors,
-                           "boards": [it["board"] for it in items]})
+                           "boards": [it["board"] for it in items], "guess": guesser.state})
             elif m := re.fullmatch(r"/video/(\d+)", url.path):
                 i = int(m.group(1))
                 if i < len(items) and proxy_path(items[i]["path"]).exists():
@@ -334,7 +382,10 @@ def serve(items: list[dict], save, hwaccel: list[str], open_browser: bool = True
                     rallies = clean_rallies(data["rallies"], items[i]["duration"])
                     with lock:
                         save(i, rallies, bool(data["done"]))
+                        moved = rallies != items[i]["rallies"]
                         items[i].update(rallies=rallies, done=bool(data["done"]))
+                    if moved:
+                        guesser.again()
                     self.json({"ok": True})
                 elif url.path == "/board":
                     i = int(data["video"])
@@ -346,6 +397,12 @@ def serve(items: list[dict], save, hwaccel: list[str], open_browser: bool = True
                         boards.forget(i)
                     else:
                         boards.mark(i, clean_quad(data["quad"]))
+                    self.json({"ok": True})
+                elif url.path == "/winner" and solve:
+                    i = int(data["video"])
+                    if not 0 <= i < len(items):
+                        raise ValueError("no such video")
+                    guesser.fix(i, float(data["t"]), data["side"])
                     self.json({"ok": True})
                 elif url.path == "/finish":
                     result["action"] = "cut" if data.get("cut") else "close"
@@ -418,11 +475,13 @@ canvas{display:block;width:100%;background:var(--panel);border-radius:4px;touch-
 <div><span>Neuer Ballwechsel ab hier</span><span><kbd>I</kbd></span></div>
 <div><span>Hier teilen</span><span><kbd>T</kbd></span></div>
 <div><span>Netzangabe (nicht schneiden)</span><span><kbd>L</kbd></span></div>
+<div id="gkey" style="display:none"><span>Punkt für den anderen</span><span><kbd>G</kbd></span></div>
 <div><span>Markierten löschen</span><span><kbd>Entf</kbd></span></div>
 <div><span>Rückgängig</span><span><kbd>Strg</kbd>+<kbd>Z</kbd></span></div>
 <div><span>Pausen überspringen</span><span><kbd>V</kbd></span></div>
 <div><span>Tempo weiterschalten (1× bis 3×)</span><span><kbd>S</kbd></span></div></div>
 <h2>Anzeigetafel</h2><div id="board"></div><div id="who"></div><button id="bmark">Tafel markieren…</button> <button id="bdel">Entfernen</button>
+<div id="gbox" style="display:none"><h2>Geschätzter Spielstand</h2><div id="guess"></div></div>
 <h2>Stellen zum Anschauen</h2><div id="spots"></div></aside></main>
 <div id="lines"><canvas id="all"></canvas><canvas id="zoom"></canvas></div>
 <div class="bar"><span id="time"></span><button id="play">Abspielen</button><button id="skip">Pausen überspringen: aus</button>
@@ -448,7 +507,7 @@ function flush(){clearTimeout(timer);const todo=[...pending.keys()];pending.clea
     const a=await fetch(api("/save"),{method:"POST",body:JSON.stringify({video:i,rallies:vids[i].rallies,done:vids[i].done})});
     if(!a.ok)throw new Error((await a.json()).error||a.status)}
     catch(e){ok=false;pending.set(i,true);say("Nicht gespeichert: "+e.message,true)}}
-    if(ok&&todo.length&&!pending.size)say("gespeichert");return ok&&!pending.size});return chain}
+    if(ok&&todo.length&&!pending.size){say("gespeichert");if(G.status!==undefined)progress()}return ok&&!pending.size});return chain}
 const num=w=>w.rallies.filter(r=>!r[2]).length;
 function info(){const c=num(W()),p=W().points,l=R().length-c;$("count").textContent=c+" Ballwechsel"+(p==null?"":" / "+p+" Punkte")+(l?" + "+l+(l>1?" Netzangaben":" Netzangabe"):"");
   $("count").className=p!=null&&c!==p?"off":"";$("done").checked=W().done;tabs();spots()}
@@ -476,6 +535,7 @@ function spots(){const al=align(),b=W().board,off=al?al.extra.length+al.missing.
     !al.pairs.some(q=>q[0][0]-1<=d.t&&d.t<=q[0][1])));
   if(trust){al.extra.forEach(r=>L.push({t:r[0],why:"Tafel: kein Punkt (Netzangabe?)",board:1}));
     al.missing.forEach(p=>L.push({t:p[0],why:"Tafel: "+p[2]+":"+p[3]+" ohne Ballwechsel",board:1}))}
+  if(guessing())(G.notes||[]).forEach(q=>{const st=G.sets.find(s=>s.set_no===q.set);if(q.bad&&q.t!=null&&st&&st.video===n)L.push({t:q.t,why:"Punkte: "+q.text})});
   L.sort((x,y)=>x.t-y.t);W().spots=L;
   $("spots").replaceChildren(...L.map(d=>{const e=document.createElement("button");
     e.textContent=fmt(d.t)+"  "+d.why;e.onclick=()=>{seek(d.t-1.5);v.play().catch(()=>{})};return e}));
@@ -487,6 +547,19 @@ function spots(){const al=align(),b=W().board,off=al?al.extra.length+al.missing.
 // . .. ... while the board is searched or read; by the clock, so that redrawing does not restart it
 function dots(){const e=$("dots");if(e)e.textContent=".".repeat(1+Math.floor(Date.now()/500)%3)}
 setInterval(dots,100);
+// Score worked out from serves and changes of ends; a scoreboard that was read counts more
+let G={};const guessing=()=>G.sets&&!(W().board&&W().board.points);
+const pointAt=r=>guessing()?G.sets.filter(s=>s.video===n).flatMap(s=>s.points).find(p=>p.start!=null&&p.start<(r[0]+r[1])/2&&(r[0]+r[1])/2<p.end):null;
+const winner=p=>p.won?W().names[p.won==="T"?0:1]:p.side==="near"?"vorne":"hinten";
+function showGuess(){$("gbox").style.display=$("gkey").style.display=G.status!==undefined?"":"none";const box=$("guess");
+  if(G.status){box.textContent="Spielstand "+G.status+(G.status.startsWith("nicht")?"":" …");return}if(!G.sets)return;
+  box.replaceChildren(...G.sets.map(s=>{const e=document.createElement("div");e.textContent="Satz "+s.set_no+": "+s.score[0]+":"+s.score[1];if(s.video===n)e.style.fontWeight=600;return e}),
+    ...(G.notes||[]).filter(q=>q.t==null||!q.bad).map(q=>{const e=document.createElement("div");e.textContent=(q.set?"Satz "+q.set+": ":"")+q.text;e.style.cssText="margin-top:4px;color:var("+(q.bad?"--warn":"--mut")+")";return e}));
+  const h=document.createElement("div");h.style.cssText="margin-top:4px;color:var(--mut)";h.textContent="Über jedem Ballwechsel steht, wer ihn gewonnen hat. „?“ ist unsicher: mit G dem anderen geben.";box.append(h)}
+async function other(){const t=v.currentTime,i=sel>=0&&R()[sel][0]<=t&&t<=R()[sel][1]?sel:at(t)>=0?at(t):sel;if(i<0||G.status===undefined)return;
+  const r=R()[i],p=pointAt(r);if(!p)return say(G.status?"Der Spielstand wird noch berechnet.":"Dieser Ballwechsel zählt nicht als Punkt.");
+  if(!await flush())return;try{const a=await fetch(api("/winner"),{method:"POST",body:JSON.stringify({video:n,t:(r[0]+r[1])/2,side:p.side==="near"?"far":"near"})});
+    if(!a.ok)throw new Error((await a.json()).error);say("Punkt geändert, der Stand wird neu berechnet.");await progress()}catch(e){say("Punkt: "+e.message,true)}}
 const busy=w=>w.board&&w.board.status&&!w.board.status.startsWith("nicht");
 function whoLeft(){const b=W().board,box=$("who");box.replaceChildren();if(!b||!b.points)return;const[x,y]=b.final,s=new Set(),Q=W().results;
   // like side_of() in board.py: the reported result may be wrong, the nearest one counts
@@ -518,15 +591,16 @@ async function send(i,what){try{const a=await fetch(api("/board"),{method:"POST"
   if(!a.ok)throw new Error((await a.json()).error);await progress()}catch(e){say("Tafel: "+e.message,true)}}
 $("bmark").onclick=markStart;$("bdel").onclick=()=>setBoard(n,null);
 function open_(i){if(mk)markStop();n=i;sel=-1;v.pause();v.removeAttribute("src");v.load();v.dataset.i="";
-  info();progress()}
+  info();showGuess();progress()}
 async function progress(){if(closed)return;try{const a=await(await fetch(api("/progress","&want="+n))).json();ready=a.progress;
-  let news=false;a.boards.forEach((b,i)=>{if(JSON.stringify(b)!==JSON.stringify(vids[i].board)){vids[i].board=b;news=news||i===n}});if(news)spots();
+  let news=false;a.boards.forEach((b,i)=>{if(JSON.stringify(b)!==JSON.stringify(vids[i].board)){vids[i].board=b;news=news||i===n}});
+  if(JSON.stringify(a.guess)!==JSON.stringify(G)){G=a.guess;news=true;showGuess()}if(news)spots();
   const w=$("wait");
   if(ready[n]>=1){w.style.display="none";if(v.dataset.i!==String(n)){v.dataset.i=n;v.src=api("/video/"+n)}}
   else{w.style.display="flex";w.textContent=a.errors[n]?"Kleine Kopie fehlgeschlagen: "+a.errors[n]:
     "Kleine Kopie zum Ansehen wird erstellt: "+Math.round(ready[n]*100)+" % (nur beim ersten Mal)"}
   }catch(e){say("Keine Verbindung zu ttcut. Läuft das Programm noch?",true)}}
-setInterval(()=>{if(n>=0&&(!(ready[n]>=1)||vids.some(busy)))progress()},1000);
+setInterval(()=>{if(n>=0&&(!(ready[n]>=1)||vids.some(busy)||(G.status&&!G.status.startsWith("nicht"))))progress()},1000);
 function seek(t){v.currentTime=clamp(t,0,W().duration-0.05)}
 function toggle(){v.paused?v.play().catch(()=>{}):v.pause()}
 function jump(dir){const e=R().flatMap(r=>[r[0],r[1]]),t=v.currentTime+1.5;
@@ -555,7 +629,7 @@ $("speed").onmouseleave=()=>$("speed").className="";setRate(1);
 document.addEventListener("keydown",e=>{if(n<0||closed)return;const k=e.key.toLowerCase();if(mk){if(k==="escape")markStop();return}
   if((e.ctrlKey||e.metaKey)&&k==="z"){e.preventDefault();return undo()} if(e.ctrlKey||e.metaKey||e.altKey)return;
   const f={" ":toggle,arrowleft:()=>seek(v.currentTime-(e.shiftKey?.1:1)),arrowright:()=>seek(v.currentTime+(e.shiftKey?.1:1)),
-    n:()=>jump(1),p:()=>jump(-1),a:setStart,e:setEnd,i:insert,t:split,l:letServe,delete:del,backspace:del,v:setSkip,s:rate}[k];
+    n:()=>jump(1),p:()=>jump(-1),a:setStart,e:setEnd,i:insert,t:split,l:letServe,g:other,delete:del,backspace:del,v:setSkip,s:rate}[k];
   if(f){e.preventDefault();if(document.activeElement)document.activeElement.blur();f()}});
 $("play").onclick=toggle;$("skip").onclick=setSkip;v.onclick=toggle;
 v.onplay=()=>$("play").textContent="Pause";v.onpause=()=>$("play").textContent="Abspielen";
@@ -591,7 +665,9 @@ function draw(){requestAnimationFrame(draw);if(n<0||closed)return;if(mk)markDraw
   for(let s=Math.ceil(left/5)*5;s<=left+SPAN;s+=5){g.fillStyle=col.line;g.fillRect(X(s),0,1,h);g.fillStyle=col.mut;g.fillText(fmt(s).split(".")[0],X(s)+4,h-5)}
   R().forEach((r,i)=>{if(r[1]<left||r[0]>left+SPAN)return;const x=X(r[0]),b=X(r[1]);
     g.fillStyle=i===sel?col.sel:r[2]?col.let:col.ral;g.globalAlpha=.55;g.fillRect(x,14,b-x,h-34);g.globalAlpha=1;
-    g.fillRect(x,14,4,h-34);g.fillRect(b-4,14,4,h-34);g.fillStyle=col.head;g.fillText(i+1+"  "+(r[1]-r[0]).toFixed(1)+" s"+(r[2]?"  Netzangabe":""),x+9,28)});
+    g.fillRect(x,14,4,h-34);g.fillRect(b-4,14,4,h-34);g.fillStyle=col.head;g.fillText(i+1+"  "+(r[1]-r[0]).toFixed(1)+" s"+(r[2]?"  Netzangabe":""),x+9,28);
+    const p=r[2]?null:pointAt(r);if(p){const s=p.score[0]+":"+p.score[1]+"  "+winner(p)+(p.fixed||p.sure>=.8?"":" ?");
+      g.save();g.beginPath();g.rect(x,0,Math.max(0,b-x),h);g.clip();g.fillText(s,x+9,43);g.restore()}});
   if(W().board&&W().board.points){g.fillStyle=col.sel;for(const p of W().board.points){const x=X((p[0]+p[1])/2);if(x>-40&&x<w)g.fillText("▾"+p[2]+":"+p[3],x-3,10)}}
   g.strokeStyle=col.mut;g.beginPath();let on=false;
   for(const[s,p]of W().scores)if(s>=left-1&&s<=left+SPAN+1){const y=h-22-p*(h-40);on?g.lineTo(X(s),y):g.moveTo(X(s),y);on=true}g.stroke();

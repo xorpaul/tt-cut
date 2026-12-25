@@ -72,6 +72,7 @@ DEFAULTS = {
     "best_of": "5",
     "points": "",
     "find_board": True,
+    "guess_points": False,
     "scoreboard_pos": "tl",
     "youtube_client": "",
     "logo": False,
@@ -378,9 +379,9 @@ def validate(cfg: dict, before_review: bool = False) -> list[str]:
         if cfg["first_server"] not in ("top", "bottom"):
             errs.append("Scoreboard: Bitte auswählen, wer im ersten Satz den ersten Aufschlag hat.")
         missing = board_missing(cfg["videos"])
-        if not lines and missing and not before_review:      # the board can be marked during the review
+        if not lines and missing and not before_review and not cfg.get("guess_points"):   # the board can be marked during the review
             errs.append("Scoreboard: Spielstand fehlt für " + ", ".join(Path(m).name for m in missing)
-                        + ". In „Schnitt prüfen…“ die Tafel markieren oder die Punktfolge eintragen.")
+                        + ". In „Schnitt prüfen…“ die Tafel markieren, die Punktfolge eintragen oder „Punkte schätzen“ ankreuzen.")
         for i, line in enumerate(lines, 1):
             if set(line.replace(" ", "")) - {"T", "B"}:
                 errs.append(f"Scoreboard: Satz {i} enthält andere Zeichen als T und B.")
@@ -407,6 +408,8 @@ def build_command(cfg: dict, match_file: Path | None, dry_run: bool = False) -> 
     if cfg["scoreboard"] and match_file:
         args += ["--scoreboard", str(match_file),
                  "--scoreboard-pos", cfg["scoreboard_pos"], "--scoreboard-width", cfg["scoreboard_width"]]
+        if cfg.get("guess_points"):
+            args.append("--guess-points")
     if cfg["logo"] and not dry_run:
         args += ["--logo", cfg["logo_file"], "--logo-height", cfg["logo_height"], "--logo-pos", cfg["logo_pos"]]
     if (cfg["scoreboard"] and match_file) or (cfg["logo"] and not dry_run):
@@ -462,6 +465,10 @@ def review_commands(cfg: dict) -> list[list[str]]:
         cmd += ["--expect", ",".join(scores)]
     if cfg.get("find_board"):
         cmd.append("--find-board")
+    if cfg.get("guess_points") and not points_lines(cfg["points"]):
+        cmd += ["--guess-points", "--best-of", str(cfg["best_of"])]
+        if cfg.get("first_server") in ("top", "bottom"):
+            cmd += ["--first-server", cfg["first_server"]]
     if cfg.get("scoreboard") and not points_lines(cfg["points"]):
         cmd.append("--need-board")                    # the burnt-in score comes from it
     for side in ("top", "bottom"):
@@ -517,6 +524,10 @@ def fmt_eta(sec) -> str:
     return f"{sec // 3600}:{sec // 60 % 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
 
 
+def title_text(part: float, eta, what: str) -> str:
+    return f"{int(100 * min(1.0, part))} %, noch {fmt_eta(eta)} – {what}"
+
+
 class ProgressModel:
     """Turns ttcut events into what the window shows (testable without tk)."""
 
@@ -529,6 +540,7 @@ class ProgressModel:
         self.step_text = ""
         self.metrics = ""
         self.live = ""
+        self.title = ""              # percent, remaining time and step for the window title
         self.sets: dict[int, dict] = {}
 
     def bounds(self, phase: str) -> tuple[float, float]:
@@ -582,6 +594,10 @@ class ProgressModel:
                 if ev.get("finishing"):
                     self.step_text, self.metrics = "Datei wird abgeschlossen …", ""
             self.step = min(1.0, frac)
+            what = {"analyze": "Analyse", "cut": "Schneiden", "join": "Zusammenfügen", "encode": "Einbrennen"}[ph]
+            # the remaining time of the analysis is for all files, so its percent too
+            self.title = "Datei wird abgeschlossen" if ev.get("finishing") else \
+                title_text(total if ph == "analyze" else frac, ev.get("eta_s"), what)
             self.overall = lo + (hi - lo) * min(1.0, total)
         elif kind == "set":
             row = self.sets.setdefault(ev["set"], {"set": ev["set"]})
@@ -598,11 +614,13 @@ class ProgressModel:
                 row["status"] = "ok" if r["note"] == "ok" else ("fehlt im Video" if r["detected"] is None
                                                                 else "prüfen")
         elif kind == "written":
+            self.title = ""
             self.overall, self.step = 1.0, 1.0
             self.step_text = f"Fertig: {ev['output']}"
             if ev.get("bytes"):
                 self.metrics = f"{ev['bytes'] / 1e9:.2f} GB"
         elif kind == "end" and self.dry_run:
+            self.title = ""          # e.g. the review comes next
             self.overall, self.step = 1.0, 1.0
             self.step_text = "Prüfung fertig"
 
@@ -680,7 +698,16 @@ def main() -> None:
     use_ffmpeg_dir(cfg.get("ffmpeg_dir", ""))
     root = tk.Tk()
     version = app_version()
-    root.title("ttcut – Tischtennis-Ballwechsel schneiden" + (f" ({version})" if version else ""))
+    base_title = "ttcut – Tischtennis-Ballwechsel schneiden" + (f" ({version})" if version else "")
+    root.title(base_title)
+    busy_titles = {"run": "", "upload": ""}      # both can be going on at the same time
+
+    def set_title(kind: str, text: str):
+        """Progress in front of the title of the main window, the one in the taskbar."""
+        if busy_titles[kind] != text:
+            busy_titles[kind] = text
+            root.title(" – ".join([" | ".join(t for t in busy_titles.values() if t), base_title]) if any(busy_titles.values())
+                       else base_title)
 
     v = {k: (tk.BooleanVar(value=val) if isinstance(val, bool) else tk.StringVar(value=str(val)))
          for k, val in cfg.items() if k not in ("videos", "points")}
@@ -989,7 +1016,9 @@ def main() -> None:
     corner.bind("<<ComboboxSelected>>", pick_corner)
     ttk.Checkbutton(fs, text="Anzeigetafel der Halle automatisch suchen, egal wo sie im Bild steht (bei „Schnitt prüfen…“)", variable=v["find_board"]).grid(
         row=1, column=0, columnspan=7, sticky="w", pady=(4, 0))
-    ttk.Label(fs, text="Punktfolge: leer lassen, wenn die Anzeigetafel der Halle im Bild ist.\n"
+    ttk.Checkbutton(fs, text="Ohne Anzeigetafel: Punkte aus Aufschlag und Seitenwechsel schätzen (Gewinner in „Schnitt prüfen…“ mit G ändern)",
+                    variable=v["guess_points"]).grid(row=6, column=0, columnspan=7, sticky="w", pady=(4, 0))
+    ttk.Label(fs, text="Punktfolge: leer lassen, wenn die Anzeigetafel der Halle im Bild ist oder die Punkte geschätzt werden.\n"
                        "Sonst eine Zeile pro Satz: T = oben gewinnt den Ballwechsel, B = unten").grid(
         row=2, column=0, columnspan=7, sticky="w", pady=(6, 0))
     points = tk.Text(fs, height=5, font=("Consolas", 10))
@@ -1148,6 +1177,7 @@ def main() -> None:
         if m.step_text:
             status.configure(text=m.step_text)
         metrics.configure(text=m.metrics)
+        set_title("run", m.title)
         live.configure(text=m.live)
         for n in sorted(m.sets):
             r = m.sets[n]
@@ -1405,6 +1435,7 @@ def main() -> None:
                     state["after"] = None
                     set_running(False)
                     if state["model"]:
+                        state["model"].title = ""            # also after an error or "Abbrechen"
                         show_progress()
                     status.configure(text=(state["model"] and state["model"].step_text or "fertig") if data == 0
                                      else f"beendet mit Fehler {data}")
@@ -1645,6 +1676,24 @@ def main() -> None:
         def post(fn):
             q.put(("call", lambda: fn() if win.winfo_exists() else None))
 
+        name = win.title()
+
+        def show_title():
+            """Percent and remaining time in front of the window titles, counting down between the 32 MB steps."""
+            if not up["busy"]:
+                return
+            left = up["left"]
+            if left is not None:
+                left = max(0, left - (time.monotonic() - up["at"]))
+            text = title_text(up["part"], left, "YouTube-Upload")
+            win.title(f"{text} – {name}")
+            set_title("upload", text)
+            root.after(1000, show_title)
+
+        def reset_title():
+            win.title(name)
+            set_title("upload", "")
+
         def begin():
             import youtube
             if up["busy"]:
@@ -1669,15 +1718,17 @@ def main() -> None:
                                        f"Video hochladen?\n\n{head}", parent=win):
                 return
             save_settings(current())
-            up.update(stop=False, busy=True)
+            up.update(stop=False, busy=True, part=0.0, left=None, at=time.monotonic())
             up_btn.configure(text="Abbrechen")
             up_lbl.configure(text="Verbinde … beim ersten Mal öffnet sich der Browser für die Anmeldung.")
+            show_title()
             t0 = time.monotonic()
 
             def progress(sent, total):
                 left = (time.monotonic() - t0) / sent * (total - sent) if sent else None
 
                 def show():
+                    up.update(part=sent / total, left=left, at=time.monotonic())
                     bar.configure(value=1000 * sent / total)
                     up_lbl.configure(text=f"{sent / 1e9:.1f} von {total / 1e9:.1f} GB, noch {fmt_eta(left)}")
                 post(show)
@@ -1695,6 +1746,7 @@ def main() -> None:
 
                 def finish():
                     up["busy"] = False
+                    reset_title()
                     up_btn.configure(text="Hochladen")
                     up_lbl.configure(text=msg)
                     if vid:
@@ -1706,7 +1758,8 @@ def main() -> None:
         def close():
             if up["busy"] and not messagebox.askyesno("Hochladen", "Der Upload läuft noch. Abbrechen?", parent=win):
                 return
-            up["stop"] = True
+            up.update(stop=True, busy=False)
+            reset_title()
             win.destroy()
         win.protocol("WM_DELETE_WINDOW", close)
 

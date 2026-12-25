@@ -13,6 +13,7 @@ Pipeline (see projektkonzept_tischtennis_auto_cut.md):
   learn     train a detector for a camera position from labelled videos
   review    correct the detected rallies in the browser
   improve   train a better detector from all checked videos
+  points    work out the score without a scoreboard in the picture
   run       analyze + segments + cut for one or more input files
 """
 from __future__ import annotations
@@ -1057,7 +1058,7 @@ def write_sample(folder: Path, video: Path, truth: list[tuple[float, float]], zo
 
 def review(videos: list[Path], p: Params, zones: dict, training: Path, expected: list[tuple[int, int]],
            hwaccel: str, open_browser: bool = True, port: int = 0, names=("oben", "unten"),
-           find_board: bool = False, need_board: bool = False) -> str:
+           find_board: bool = False, need_board: bool = False, guess: dict | None = None) -> str:
     """Correct the detected rallies in the browser. Every change is stored in
     <video>.ttcut.review.json; videos marked as checked also get labels
     (<video>.truth.csv) and a training sample. Returns 'cut' or 'close'."""
@@ -1121,7 +1122,18 @@ def review(videos: list[Path], p: Params, zones: dict, training: Path, expected:
             sample_path(training, v).unlink(missing_ok=True)
 
     try:
-        return serve(items, save, hwaccel_args(hwaccel), open_browser, port, find_board)
+        solve = None
+        if guess:
+            def solve(state: list[list[tuple]]) -> dict:
+                """The score for the rallies as they are on the page."""
+                import points
+                fixed = {(v, t): side for v in videos for t, side in points.read_winners(v).items()}
+                played = [[(r[0], r[1]) for r in rs if not (len(r) > 2 and r[2])] for rs in state]    # without lets
+                parts = [points.Part(v, st, True) for v, rs in zip(videos, played)
+                         for st in ([rs] if len(expected) == len(videos) else split_sets(rs, p.set_gap)) if st]
+                return points.guess(parts, p, zones, guess["best_of"], expected, guess["first_server"], fixed,
+                                    len(expected) == len(videos), names, lambda t: None)
+        return serve(items, save, hwaccel_args(hwaccel), open_browser, port, find_board, solve)
     finally:
         pool.shutdown()
 
@@ -1514,6 +1526,47 @@ def points_from_boards(plans: list[SetPlan], expected: list[tuple[int, int]]) ->
     return seqs, problems
 
 
+def guess_points(plans: list[SetPlan], p: Params, zones: dict, reviewed: set[Path], expected, best_of: int,
+                 first_server: str | None, one_set_per_video: bool, names=("oben", "unten")) -> dict:
+    """The score worked out from serves, changes of ends and poses (points.py)."""
+    import points
+    parts = [points.Part(pl.video, pl.rallies if pl.video in reviewed else
+                         padded_phases(pl.rallies, p, probe_video(pl.video)[2]), pl.video in reviewed) for pl in plans]
+    fixed = {(v, t): side for v in {pl.video for pl in plans} for t, side in points.read_winners(v).items()}
+    g = points.guess(parts, p, zones, best_of, expected, first_server, fixed, one_set_per_video, names,
+                     lambda t: print(t, file=sys.stderr))
+    REP.event("guess", **g)
+    return g
+
+
+def plans_from_guess(plans: list[SetPlan], g: dict, p: Params, reviewed: set[Path]) -> list[SetPlan]:
+    """One plan per guessed set and one rally per point, as the scoreboard
+    needs it. What is cut stays the same."""
+    out = []
+    for n, q in enumerate(g["sets"]):
+        video = Path(q["video"])
+        times = [t for pt in q["points"] if pt["start"] is not None for t in (pt["start"], pt["end"])]
+        if len(g["sets"]) == len(plans):
+            segs = plans[n].segments
+        else:                                     # divided differently: by the middle of every clip
+            mine = [(min(t["start"] for t in o["points"] if t["start"] is not None), k) for k, o in enumerate(g["sets"])
+                    if o["video"] == q["video"]]
+            owner = lambda s: max((m for m in mine if m[0] <= (s[0] + s[1]) / 2), default=min(mine))[1]
+            segs = [s for pl in plans if pl.video == video for s in pl.segments if owner(s) == n]
+        rallies, last = [], times[0]
+        for pt in q["points"]:
+            if pt["start"] is not None:
+                s, e = pt["start"], pt["end"]
+                last = e                          # points.py gives the end without the padding
+                if sum(max(0.0, min(e, b) - max(s, a)) for a, b in segs) <= (e - s) / 2:
+                    print(f"{video.name}: der Ballwechsel bei {fmt_time(s)} zählt als Punkt, fehlt aber im Schnitt", file=sys.stderr)
+                rallies.append((s, last))
+            else:
+                rallies.append((last, last))      # no rally seen for this point: together with the one before
+        out.append(SetPlan(video, segs, rallies))
+    return out
+
+
 def encode_with_progress(cmd: list[str], total: float, cwd: Path) -> None:
     """Run an encoding ffmpeg with -progress pipe:1 and report percent, fps,
     speed and ETA."""
@@ -1754,7 +1807,7 @@ def read_edit_score(edited: Path, box=SCORE_BOX, fps: float = 10.0, threshold: f
     w, h, _ = probe_video(edited)
     x, y, bw, bh = (round(box[0] * w), round(box[1] * h), round(box[2] * w), round(box[3] * h))
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(edited), "-map", "0:v:0",
-                          "-vf", f"fps={fps},crop={bw}:{bh}:{x}:{y},format=gray", "-f", "rawvideo", "-"],
+                          "-vf", f"fps={fps},format=gray,crop={bw}:{bh}:{x}:{y}", "-f", "rawvideo", "-"],
                          check=True, capture_output=True).stdout
     a = np.frombuffer(raw, np.uint8).reshape(-1, bh, bw).astype(np.int16)
     n = len(a)
@@ -1917,6 +1970,9 @@ def add_scoreboard(ap: argparse.ArgumentParser) -> None:
     g = ap.add_argument_group("scoreboard and logo (burnt in, needs re-encoding)")
     g.add_argument("--scoreboard", type=Path, metavar="MATCH.json",
                    help="burn in a scoreboard; the file names the players and who won each rally")
+    g.add_argument("--guess-points", action="store_true",
+                   help="work out the score from serves, changes of ends and poses where no scoreboard was read; "
+                        "who won a rally is a guess")
     g.add_argument("--encoder", default="libx264",
                    help="video encoder for the burn-in: libx264 (CPU), h264_nvenc / hevc_nvenc (NVIDIA)")
     g.add_argument("--scoreboard-width", type=float, default=0.35, help="width as part of the video width")
@@ -2007,7 +2063,7 @@ def check_expected(counts: list[int], expected: list[tuple[int, int]]) -> bool:
         elif c == pts:
             note = "ok"
         else:
-            note = f"{c - pts:+d} ({'rallies split or false alarms' if c > pts else 'rallies missed'})"
+            note = f"{c - pts:+d} ({'rallies split or false alarms' if c > pts else 'rallies missed, or several in one block'})"
         ok &= note == "ok"
         rows.append({"set": i + 1, "expected": f"{e[0]}:{e[1]}" if e else None, "expected_points": pts,
                      "detected": c, "diff": (c - pts) if c is not None and pts is not None else None,
@@ -2070,6 +2126,7 @@ def main() -> None:
     c = sub.add_parser("cut", help="cut and join rallies of one or more analysed videos")
     c.add_argument("videos", type=Path, nargs="+")
     c.add_argument("-o", "--output", type=Path, required=True)
+    c.add_argument("--zones", type=Path, default=Path("zones.json"), help="for --guess-points without --detector")
     c.add_argument("--keep-clips", action="store_true")
     c.add_argument("--audio", choices=["keep", "mono", "left", "right"], default="keep",
                    help="sound: unchanged, both channels mixed to mono, or only the left / right one on both sides")
@@ -2139,6 +2196,20 @@ def main() -> None:
     rv.add_argument("--port", type=int, default=0)
     rv.add_argument("--events", action="store_true")
     add_params(rv)
+
+    rv.add_argument("--guess-points", action="store_true", help="work out and show the score, winners can be corrected")
+    rv.add_argument("--first-server", choices=["top", "bottom"], help="who serves first in the first set")
+    rv.add_argument("--best-of", type=int, choices=[3, 5, 7], default=5)
+
+    pt = sub.add_parser("points", help="work out the score of an analysed match without a scoreboard in the picture")
+    pt.add_argument("videos", type=Path, nargs="+", help="analysed videos of one match, in order")
+    pt.add_argument("--zones", type=Path, default=Path("zones.json"))
+    pt.add_argument("--reviewed", action="store_true", help="use the rallies corrected with 'review'")
+    pt.add_argument("--expect", help="real set scores if known, e.g. '9:11,10:12,11:9' (top:bottom)")
+    pt.add_argument("--first-server", choices=["top", "bottom"], help="who serves first in the first set")
+    pt.add_argument("--best-of", type=int, choices=[3, 5, 7], default=5)
+    pt.add_argument("--json", action="store_true", help="print everything as JSON")
+    add_params(pt)
 
     im = sub.add_parser("improve", help="train a better detector from all checked videos")
     im.add_argument("--training", type=Path, default=Path(__file__).resolve().parent / "training")
@@ -2226,9 +2297,23 @@ def main() -> None:
         det = load_detector(args.detector)
         action = review(args.videos, params_from(args), det["zones"] if det else load_zones(args.zones), args.training,
                         parse_set_scores(args.expect) if args.expect else [], args.hwaccel, not args.no_browser,
-                        args.port, (args.top, args.bottom), args.find_board, args.need_board)
+                        args.port, (args.top, args.bottom), args.find_board, args.need_board,
+                        {"best_of": args.best_of, "first_server": args.first_server} if args.guess_points else None)
         REP.event("review", action=action)
         REP.close()
+    elif args.cmd == "points":
+        p, expected = params_from(args), parse_set_scores(args.expect) if args.expect else []
+        single, reviewed, plans = len(expected) == len(args.videos), set(), []
+        for v in args.videos:
+            rev = read_review(v) if args.reviewed else None
+            if rev:
+                reviewed.add(v)
+            plans += plan_video(v, need_csv(v, None), p, single, [(s, e) for s, e, let in rev["rallies"] if not let] if rev else None)
+        g = guess_points(plans, p, {} if p.detector else load_zones(args.zones), reviewed, expected, args.best_of, args.first_server, single)
+        if args.json:
+            print(json.dumps(g, ensure_ascii=False))
+        elif g["sets"] and g["sets"][0]["seq"]:
+            print("\n".join(q["seq"] for q in g["sets"]))
     elif args.cmd == "improve":
         REP.open(None, args.events)
         improve(args.training, args.detector, {} if args.detector else load_zones(args.zones), args.out,
@@ -2306,7 +2391,7 @@ def cut_or_run(args, default_csv) -> None:
     one_set_per_video = bool(expected) and len(expected) == len(args.videos)
     if one_set_per_video:
         print(f"{len(expected)} set scores for {len(args.videos)} videos: every video is one set", file=sys.stderr)
-    set_no = 1
+    set_no, reviewed = 1, set()
     for k, v in enumerate(args.videos, 1):
         csv_path = default_csv(v)
         if v in todo:
@@ -2318,6 +2403,7 @@ def cut_or_run(args, default_csv) -> None:
         rev = read_review(v) if args.reviewed else None
         kept = [(s, e) for s, e, let in rev["rallies"] if not let] if rev else None
         if rev:
+            reviewed.add(v)
             lets = len(rev["rallies"]) - len(kept)
             print(f"{v.name}: {len(kept)} rallies from the review" + (f", {lets} let(s) left out" if lets else ""),
                   file=sys.stderr)
@@ -2343,6 +2429,18 @@ def cut_or_run(args, default_csv) -> None:
                 print(f"Satz {n}: Spielstand von der Anzeigetafel, {t}:{b}"
                       + (f" (im Spielbericht {expected[n - 1][0]}:{expected[n - 1][1]}, es gilt die Tafel)" if off else ""),
                       file=sys.stderr)
+        if problems and args.guess_points:
+            g = guess_points(plans, p, {} if p.detector else load_zones(args.zones), reviewed, expected,
+                             match.best_of, match.first_server, one_set_per_video, (match.top, match.bottom))
+            if g["sets"]:
+                read = {pl.video: (pl, q) for pl, q in zip(plans, sets) if q}    # a scoreboard that was read counts
+                guessed = plans_from_guess(plans, g, p, reviewed)
+                sets = [read[pl.video][1] if pl.video in read else q["seq"] for pl, q in zip(guessed, g["sets"])]
+                plans = [read[pl.video][0] if pl.video in read else pl for pl in guessed]
+                problems = []
+                print("Scoreboard: Spielstand geschätzt für Satz " + ", ".join(
+                    str(n) for n, pl in enumerate(plans, 1) if pl.video not in read)
+                    + ". Wer einen Ballwechsel gewonnen hat, ist nicht sicher; korrigieren in „Schnitt prüfen…“ mit G", file=sys.stderr)
         if problems and not getattr(args, "dry_run", False):
             sys.exit("Scoreboard nicht möglich:\n  " + "\n  ".join(problems))
         for pr in problems:
