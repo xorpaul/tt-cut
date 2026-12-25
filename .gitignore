@@ -15,3 +15,4 @@ ttcut-*/
 *.ttcut.proxy*.mp4*
 training/
 detector.*-2*.json
+client_secret*.json

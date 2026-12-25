@@ -207,7 +207,7 @@ class Renderer:
     def __init__(self, m: Match, width: int, font: str | None = None, font_bold: str | None = None):
         from PIL import ImageFont
         self.m = m
-        self.w = width
+        self.w = width // 2 * 2         # even: the video has one colour value per 2 x 2 pixels
         self.s = width / 946           # design size of the original background
         reg = find_font("regular", font)
         bold = find_font("bold", font_bold)
@@ -240,7 +240,7 @@ class Renderer:
         return size
 
     def size(self) -> tuple[int, int]:
-        return self.w, round(260 * self.s)
+        return self.w, round(130 * self.s) * 2
 
     def render(self, st: State, path: Path) -> None:
         self.image(st).save(path)

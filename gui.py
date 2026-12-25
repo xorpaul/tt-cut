@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -72,6 +73,7 @@ DEFAULTS = {
     "points": "",
     "find_board": True,
     "scoreboard_pos": "tl",
+    "youtube_client": "",
     "scoreboard_width": "0.35",
     "device": "auto",
     "hwaccel": "none",
@@ -819,6 +821,7 @@ def main() -> None:
     swap = tk.BooleanVar(value=False)
     ttk.Checkbutton(league, text="Gast oben im Scoreboard", variable=swap,
                     command=lambda: apply_match()).grid(row=3, column=1, sticky="w")
+    ttk.Button(league, text="YouTube…", command=lambda: youtube_window()).grid(row=3, column=3, sticky="w")
     league.columnconfigure(1, weight=1)
 
     other = ttk.Frame(fm)
@@ -1095,10 +1098,15 @@ def main() -> None:
 
     fl = ttk.Frame(right)
     fl.pack(fill="x")
-    ttk.Label(fl, text="Debug-Log:").pack(side="left")
-    ttk.Button(fl, text="für Menschen öffnen", command=lambda: open_log(0)).pack(side="left", padx=4)
-    ttk.Button(fl, text="JSON öffnen", command=lambda: open_log(1)).pack(side="left")
-    ttk.Button(fl, text="KI-Zusammenfassung kopieren", command=lambda: copy_ai()).pack(side="left", padx=4)
+    debug_btn = ttk.Menubutton(fl, text="Debug")
+    debug_btn.pack(side="left")
+    debug_menu = tk.Menu(debug_btn, tearoff=False)
+    debug_btn["menu"] = debug_menu
+    debug_menu.add_command(label="Geschwindigkeit testen…", command=lambda: speed_window())
+    debug_menu.add_separator()
+    debug_menu.add_command(label="Log öffnen (für Menschen)", command=lambda: open_log(0))
+    debug_menu.add_command(label="Log öffnen (JSON)", command=lambda: open_log(1))
+    debug_menu.add_command(label="KI-Zusammenfassung kopieren", command=lambda: copy_ai())
 
     # log
     logbox = ScrolledText(right, font=("Consolas", 9), state="disabled", wrap="none")
@@ -1174,7 +1182,10 @@ def main() -> None:
             match_file = Path(c["output"]).with_suffix(".match.json")
             match_file.write_text(json.dumps(match_dict(c), indent=2, ensure_ascii=False), encoding="utf-8")
             log(f"Match-Datei: {match_file}")
-        launch([build_command(c, match_file, dry_run)], ProgressModel(c["scoreboard"], dry_run))
+        def done():                     # league match cut: offer title, description and upload
+            if not dry_run and c["match_type"] == "league" and state["report"] and match_box.current() >= 0:
+                root.after(300, youtube_window)
+        launch([build_command(c, match_file, dry_run)], ProgressModel(c["scoreboard"], dry_run), done)
 
     def launch(cmds: list[list[str]], model, after=None):
         """Run the commands one after the other; stop at the first error.
@@ -1463,6 +1474,283 @@ def main() -> None:
                 q.put(("call", apply))
             threading.Thread(target=work, daemon=True).start()
         show(pos[0])
+
+    # ---- title and description for YouTube, with the QTTR values of the players
+    def youtube_window():
+        rep, i = state["report"], match_box.current()
+        if rep is None or i < 0:
+            messagebox.showinfo("YouTube", "Bitte zuerst den Spielbericht laden und das Spiel auswählen.")
+            return
+        m = state["matches"][i]
+        own = v["player_filter"].get().strip()
+        win = tk.Toplevel(root)
+        win.title(f"YouTube – {m.label}")
+        win.configure(bg=colors()["bg"])
+        body = ttk.Frame(win, padding=10)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+        names = m.home + m.away
+        values = {n: tk.StringVar() for n in names}
+        kinds: dict = {}
+        ttk.Label(body, text="QTTR:").grid(row=0, column=0, sticky="nw")
+        ratings = ttk.Frame(body)
+        ratings.grid(row=0, column=1, sticky="w", padx=4)
+        for r, n in enumerate(names):
+            ttk.Entry(ratings, textvariable=values[n], width=6).grid(row=r, column=0, pady=1)
+            ttk.Label(ratings, text=n).grid(row=r, column=1, sticky="w", padx=6)
+            kinds[n] = ttk.Label(ratings, text="", style="Muted.TLabel")
+            kinds[n].grid(row=r, column=2, sticky="w", padx=6)
+        info = ttk.Label(body, text="QTTR-Werte werden geladen …", style="Muted.TLabel")
+        info.grid(row=1, column=1, sticky="w", padx=4, pady=(2, 8))
+        ttk.Label(body, text="Titel:").grid(row=2, column=0, sticky="w")
+        title = tk.StringVar()
+        ttk.Entry(body, textvariable=title, width=90).grid(row=2, column=1, sticky="ew", padx=4)
+        count = ttk.Label(body, text="")
+        count.grid(row=3, column=1, sticky="w", padx=4)
+        ttk.Label(body, text="Beschreibung:").grid(row=4, column=0, sticky="nw", pady=(6, 0))
+        c = colors()
+        desc = tk.Text(body, height=8, width=90, font=("Consolas", 10), bg=c.get("input", "white"),
+                       fg=c.get("fg", "black"), insertbackground=c.get("fg", "black"))
+        desc.grid(row=4, column=1, sticky="nsew", padx=4, pady=(6, 0))
+        body.rowconfigure(4, weight=1)
+
+        def copy(text: str, btn):
+            root.clipboard_clear()
+            root.clipboard_append(text)
+            btn.configure(text="Kopiert")
+        b1 = ttk.Button(body, text="Kopieren", command=lambda: copy(title.get(), b1))
+        b1.grid(row=2, column=2)
+        b2 = ttk.Button(body, text="Kopieren", command=lambda: copy(desc.get("1.0", "end").strip(), b2))
+        b2.grid(row=4, column=2, sticky="n", pady=(6, 0))
+
+        def show_count(*_):
+            n = len(title.get())
+            count.configure(text=f"{n} von 100 Zeichen" + (" – zu lang für YouTube" if n > 100 else ""))
+        title.trace_add("write", show_count)
+
+        def fill(*_):
+            q_now = {n: int(x.get()) if x.get().strip().isdigit() else None for n, x in values.items()}
+            t, d = report.youtube_text(rep, m, q_now, own)
+            title.set(t)
+            desc.delete("1.0", "end")
+            desc.insert("1.0", d)
+            b1.configure(text="Kopieren")
+            b2.configure(text="Kopieren")
+        for x in values.values():
+            x.trace_add("write", fill)
+        fill()
+
+        def work():
+            try:
+                found = report.qttr_at_match(rep, names)
+                err = ""
+            except Exception as e:  # noqa: BLE001
+                found, err = {}, f"QTTR-Werte nicht geladen: {e}"
+
+            def apply():
+                if not win.winfo_exists():
+                    return
+                for n, (val, kind) in found.items():
+                    if val and not values[n].get():         # keep what was typed meanwhile
+                        values[n].set(str(val))
+                        kinds[n].configure(text={report.EXACT: "gültig am Spieltag",
+                                                 report.LINEUP: "aus der Mannschaftsmeldung der Halbserie, etwas älter",
+                                                 report.TODAY: "heutiger Wert, bitte prüfen"}[kind])
+                missing = [n for n, (val, _) in found.items() if not val]
+                info.configure(text=err or ("Nicht gefunden: " + ", ".join(missing) if missing else
+                                            "Werte von mytischtennis.de, hier änderbar."))
+            q.put(("call", apply))
+        threading.Thread(target=work, daemon=True).start()
+
+        # upload
+        up = {"stop": False, "busy": False}
+        fu = ttk.LabelFrame(body, text="Auf YouTube hochladen (privat, veröffentlichen in YouTube Studio)", padding=6)
+        fu.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        fu.columnconfigure(1, weight=1)
+        path = Path(v["output"].get())
+        ttk.Label(fu, text="Video:").grid(row=0, column=0, sticky="w")
+        ttk.Label(fu, text=str(path) if v["output"].get() else "keine Ausgabedatei gewählt").grid(
+            row=0, column=1, columnspan=2, sticky="w", padx=4)
+        ttk.Label(fu, text="Zugangsdatei:").grid(row=1, column=0, sticky="w")
+        ttk.Entry(fu, textvariable=v["youtube_client"]).grid(row=1, column=1, sticky="ew", padx=4)
+        ttk.Button(fu, text="…", width=3, command=lambda: v["youtube_client"].set(filedialog.askopenfilename(
+            parent=win, title="client_secret….json aus der Google Cloud Console", filetypes=[("JSON", "*.json")])
+            or v["youtube_client"].get())).grid(row=1, column=2)
+        up_btn = ttk.Button(fu, text="Hochladen", command=lambda: begin())
+        up_btn.grid(row=2, column=0, pady=(6, 0))
+        bar = ttk.Progressbar(fu, maximum=1000)
+        bar.grid(row=2, column=1, columnspan=2, sticky="ew", padx=4, pady=(6, 0))
+        up_lbl = ttk.Label(fu, text="Einrichtung der Zugangsdatei: siehe README, „YouTube“")
+        up_lbl.grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+        def post(fn):
+            q.put(("call", lambda: fn() if win.winfo_exists() else None))
+
+        def begin():
+            import youtube
+            if up["busy"]:
+                up["stop"] = True
+                up_lbl.configure(text="wird abgebrochen …")
+                return
+            if state["proc"]:
+                messagebox.showinfo("Hochladen", "Bitte warten, bis der laufende Schnitt fertig ist.", parent=win)
+                return
+            if not v["output"].get() or not path.is_file():
+                messagebox.showerror("Hochladen", "Das fertige Video gibt es noch nicht.", parent=win)
+                return
+            head, text = title.get().strip(), desc.get("1.0", "end").strip()
+            try:
+                client = youtube.load_client(Path(v["youtube_client"].get()))
+            except RuntimeError as e:
+                messagebox.showerror("Hochladen", str(e), parent=win)
+                return
+            if not messagebox.askyesno("Hochladen", f"{path.name} ({path.stat().st_size / 1e9:.1f} GB) als privates "
+                                       f"Video hochladen?\n\n{head}", parent=win):
+                return
+            save_settings(current())
+            up.update(stop=False, busy=True)
+            up_btn.configure(text="Abbrechen")
+            up_lbl.configure(text="Verbinde … beim ersten Mal öffnet sich der Browser für die Anmeldung.")
+            t0 = time.monotonic()
+
+            def progress(sent, total):
+                left = (time.monotonic() - t0) / sent * (total - sent) if sent else None
+
+                def show():
+                    bar.configure(value=1000 * sent / total)
+                    up_lbl.configure(text=f"{sent / 1e9:.1f} von {total / 1e9:.1f} GB, noch {fmt_eta(left)}")
+                post(show)
+
+            def send():
+                vid = None
+                try:
+                    vid = youtube.upload(path, head, text, client, progress, lambda: up["stop"])
+                    msg = "Hochgeladen, privat: " + youtube.studio_url(vid)
+                except youtube.Cancelled:
+                    msg = "Upload abgebrochen."
+                except Exception as e:  # noqa: BLE001
+                    msg = f"Fehler: {e}"
+                q.put(("line", msg))
+
+                def finish():
+                    up["busy"] = False
+                    up_btn.configure(text="Hochladen")
+                    up_lbl.configure(text=msg)
+                    if vid:
+                        up_btn.configure(state="disabled")          # not twice
+                        webbrowser.open(youtube.studio_url(vid))
+                post(finish)
+            threading.Thread(target=send, daemon=True).start()
+
+        def close():
+            if up["busy"] and not messagebox.askyesno("Hochladen", "Der Upload läuft noch. Abbrechen?", parent=win):
+                return
+            up["stop"] = True
+            win.destroy()
+        win.protocol("WM_DELETE_WINDOW", close)
+
+    # ---- speed of the graphics card: decoding, encoders, scoreboard
+    def speed_window():
+        import speedtest
+        vids = list(videos.get(0, "end"))
+        if not vids:
+            messagebox.showinfo("Geschwindigkeit testen", "Bitte zuerst ein Video in die Liste aufnehmen.")
+            return
+        use_ffmpeg_dir(v["ffmpeg_dir"].get())
+        sel = videos.curselection()
+        path = Path(vids[sel[0] if sel else 0])
+        c = current()
+        folder = Path(c["output"]).parent if c["output"] and Path(c["output"]).parent.is_dir() else path.parent
+        win = tk.Toplevel(root)
+        win.title(f"Geschwindigkeit testen – {path.name}")
+        win.configure(bg=colors()["bg"])
+        st = {"procs": [], "stop": False, "running": False, "text": ""}
+        body = ttk.Frame(win, padding=10)
+        body.pack(fill="both", expand=True)
+        last = speedtest.last_burn(debug_logs(c["output"])[1]) if c["output"] else "keine Ausgabedatei gewählt"
+        ttk.Label(body, text=f"Letztes Einbrennen: {last}", wraplength=820, justify="left").pack(anchor="w")
+        ttk.Label(body, text="Der Test kodiert 15 Sekunden aus der Mitte des Videos auf verschiedene Arten "
+                             "(etwa 1 bis 2 Minuten) und löscht die Testdateien wieder.",
+                  style="Muted.TLabel").pack(anchor="w", pady=(4, 6))
+        cols = {"test": ("Test", 330), "speed": ("Echtzeit", 80), "fps": ("Bilder/s", 80),
+                "enc": ("Encoder", 80), "dec": ("Decoder", 80), "gpu": ("Grafik", 80), "clock": ("Takt MHz", 90)}
+        grid = ttk.Treeview(body, columns=list(cols), show="headings", height=7, selectmode="none")
+        for k, (name, w) in cols.items():
+            grid.heading(k, text=name)
+            grid.column(k, width=w, anchor="w" if k == "test" else "center", stretch=k == "test")
+        for tag in ("bad", "run"):
+            grid.tag_configure(tag, foreground=colors()[tag])
+        grid.pack(fill="both", expand=True)
+        result = ttk.Label(body, text="", wraplength=820, justify="left")
+        result.pack(anchor="w", pady=8)
+        row = ttk.Frame(body)
+        row.pack(fill="x")
+
+        def copy():
+            root.clipboard_clear()
+            root.clipboard_append(st["text"])
+            copy_btn.configure(text="Kopiert")
+        start_btn = ttk.Button(row, text="Test starten", command=lambda: begin())
+        start_btn.pack(side="left")
+        copy_btn = ttk.Button(row, text="Ergebnis kopieren", command=copy, state="disabled")
+        copy_btn.pack(side="left", padx=6)
+
+        def post(fn):               # from the test thread into the window
+            q.put(("call", lambda: fn() if win.winfo_exists() else None))
+
+        def show_case(case):
+            post(lambda: grid.insert("", "end", iid=case["key"], values=[case["label"], "läuft …"], tags=("run",)))
+
+        def show_row(case, r, fps):
+            def pct(k):
+                return f"{r[k]} %" if k in r else "–"
+            vals = [case["label"], "Fehler"] if "error" in r else [
+                case["label"], f"{r['speed']:.2f}×", f"{r['speed'] * fps:.0f}", pct("encoder"), pct("decoder"),
+                pct("gpu"), r.get("clock", "–")]
+            post(lambda: grid.item(case["key"], values=vals, tags=("bad",) if "error" in r else ()))
+
+        def begin():
+            if state["proc"]:
+                messagebox.showinfo("Geschwindigkeit testen", "Es läuft gerade ein Vorgang. Der Test wäre dann "
+                                    "falsch, bitte danach starten.", parent=win)
+                return
+            st.update(running=True, text="")
+            grid.delete(*grid.get_children())
+            result.configure(text="")
+            start_btn.configure(state="disabled")
+            copy_btn.configure(state="disabled", text="Ergebnis kopieren")
+
+            def work():
+                try:
+                    fps = speedtest.video_info(path)["fps"]
+                    res = speedtest.run(path, c["encoder"], board_ratio, c["scoreboard_pos"], folder,
+                                        on_case=show_case, on_row=lambda k, r: show_row(k, r, fps),
+                                        procs=st["procs"], cancelled=lambda: st["stop"])
+                    if st["stop"]:
+                        return
+                    text = speedtest.report(res)
+                    lines = [f"• {x}" for x in res["verdict"]]
+                    lines += [f"Fehler bei {r['label']}: {r['error']}" for r in res["rows"].values() if "error" in r]
+                except Exception as e:  # noqa: BLE001
+                    text, lines = f"Test fehlgeschlagen: {e}", [f"Test fehlgeschlagen: {e}"]
+
+                def finish():
+                    st.update(running=False, text=text)
+                    result.configure(text="\n".join(lines))
+                    start_btn.configure(state="normal", text="Noch einmal")
+                    copy_btn.configure(state="normal")
+                    log(text)
+                post(finish)
+            threading.Thread(target=work, daemon=True).start()
+
+        def closed(e):
+            if e.widget is win:
+                st["stop"] = True
+                for p in st["procs"]:
+                    if p.poll() is None:
+                        p.kill()
+        board_ratio = board_percent() / 100
+        win.bind("<Destroy>", closed)
 
     # ---- scoreboard on a frame of the video: size, corner, jersey colours
     def preview_board():
