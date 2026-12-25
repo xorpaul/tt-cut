@@ -28,6 +28,7 @@ the next one; the match ends when one side has won best_of // 2 + 1 sets.
 """
 from __future__ import annotations
 
+import functools
 import json
 import sys
 from dataclasses import dataclass
@@ -152,6 +153,7 @@ FONT_DIRS = ["/usr/share/fonts", "/usr/local/share/fonts", str(Path.home() / ".f
              "/Library/Fonts", "/System/Library/Fonts", "C:/Windows/Fonts"]
 
 
+@functools.lru_cache(maxsize=None)
 def find_font(kind: str, override: str | None):
     if override:
         return override
@@ -171,9 +173,33 @@ def hex_rgb(c: str) -> tuple[int, int, int]:
     return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
 
 
+def jersey_tile(color: tuple[int, int, int], size: int):
+    """Square in the main colour of the jersey that fades to black towards
+    the bottom right corner. The thin grey edge keeps dark jerseys visible."""
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (size, size))
+    px = img.load()
+    for y in range(size):
+        for x in range(size):
+            k = min(1.0, 2 - (x + y) / max(1, size - 1))      # full colour up to the diagonal
+            px[x, y] = (*(round(c * k) for c in color), 255)
+    if max(color) < 90:
+        ImageDraw.Draw(img).rectangle([0, 0, size - 1, size - 1], outline=(110, 110, 110, 255),
+                                      width=max(1, size // 25))
+    return img
+
+
+def board_place(vw: int, vh: int, sw: int, sh: int, position: str) -> tuple[int, int]:
+    """Top left corner of a scoreboard of sw x sh in a video of vw x vh."""
+    m = round(vw * 0.02)
+    x = m if position[1] == "l" else vw - sw - m
+    y = m if position[0] == "t" else vh - sh - m
+    return x // 2 * 2, y // 2 * 2
+
+
 class Renderer:
     """Draws the scoreboard in the style of tabletennis_scoreboard_obs: dark
-    panel, colour square and name per side, serve triangle, games on an
+    panel, square in the jersey colour fading to black and name per side, serve triangle, games on an
     orange column, points in white, GAME/MATCH POINT tab above."""
 
     ORANGE = (252, 101, 0)
@@ -217,6 +243,9 @@ class Renderer:
         return self.w, round(260 * self.s)
 
     def render(self, st: State, path: Path) -> None:
+        self.image(st).save(path)
+
+    def image(self, st: State):
         from PIL import Image, ImageDraw
         s = self.s
         W, H = self.size()
@@ -240,7 +269,7 @@ class Renderer:
             name = self.m.top if side == "top" else self.m.bottom
             color = hex_rgb(self.m.top_color if side == "top" else self.m.bottom_color)
             q = round(50 * s)
-            d.rectangle([round(15 * s), cy - q / 2, round(15 * s) + q, cy + q / 2], fill=color + (255,))
+            img.paste(jersey_tile(color, q), (round(15 * s), round(cy - q / 2)))
             # first name regular, last name bold, all upper case
             x = round(85 * s)
             if name_size is None:
@@ -279,4 +308,4 @@ class Renderer:
             x0 = x1 - tw - 2 * pad
             d.rectangle([x0, 0, x1, top_off], fill=(24, 24, 24, 235))
             d.text(((x0 + x1) / 2, top_off / 2), st.flag, font=self.f_flag, fill=self.ORANGE, anchor="mm")
-        img.save(path)
+        return img
