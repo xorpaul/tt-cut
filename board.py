@@ -26,6 +26,8 @@ TOP = 20                               # highest score of one player
 CARD = 0.285                           # width of a number, as part of the marked row
 SHIFTS = [(dx, dy) for dx in (-2, -1, 0, 1, 2) for dy in (-2, -1, 0, 1, 2)]   # 1/16 of a number's width
 FIRST, SURE = 0.62, 0.75               # similarity needed with drawn / learned digits
+GAP = 10                               # least number of frames between two points, 5 s
+LEARN = 0.05                           # a frame teaches a number only if no other one fits much better
 
 
 def norm(p):
@@ -50,7 +52,7 @@ def read_frames(video: Path, quad, size: tuple[int, int]):
     w, h = (int(x) for x in hi - lo)
     f = min(1.0, 40 / max(1.0, np.linalg.norm(q[3] - q[0])))      # large boards: smaller is enough
     ow, oh = max(8, round(w * f)), max(8, round(h * f))
-    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-skip_frame", "nokey", "-i", str(video), "-an", "-vf",
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-discard:v", "nokey", "-i", str(video), "-an", "-vf",
            f"fps={FPS},crop={w}:{h}:{lo[0]}:{lo[1]}:exact=1,scale={ow}:{oh}:flags=area", "-pix_fmt", "rgb24",
            "-f", "rawvideo", "-"]
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **NO_WINDOW)
@@ -72,7 +74,7 @@ def patches(frames, quad, side: int, shifts=SHIFTS):
     for k, s in enumerate(shifts):
         x, y = (np.clip(g[..., i] + s[i] * step, 0, m - 1.001) for i, m in enumerate((w, h)))
         x0, y0 = x.astype(int), y.astype(int)
-        fx, fy = (x - x0)[..., None], (y - y0)[..., None]
+        fx, fy = ((a - a0)[..., None].astype(np.float32) for a, a0 in ((x, x0), (y, y0)))
         c = (frames[:, y0, x0] * (1 - fx) * (1 - fy) + frames[:, y0, x0 + 1] * fx * (1 - fy)
              + frames[:, y0 + 1, x0] * (1 - fx) * fy + frames[:, y0 + 1, x0 + 1] * fx * fy)
         out[:, k] = (c.max(-1) - c.min(-1)).reshape(len(frames), -1)
@@ -105,37 +107,92 @@ def refine(frames, quad, drawn):
     return quad
 
 
+def follow(frames, quad, drawn, step: int = 40):
+    """The board may be pushed a little during the set (turning a number is
+    enough): where it stands in every stretch of 20 s. Returns the offset
+    of every frame in pixels of the frames."""
+    unit = np.linalg.norm(quad[1] - quad[0]) * CARD / 16
+    grid = [(dx, dy) for dx in range(-10, 11, 2) for dy in range(-6, 7, 2)]
+    some = np.arange(0, len(frames), 2)
+    flat = drawn.reshape(-1, TW * TH)
+    fit = np.zeros((len(some), len(grid)), np.float32)
+    for s in (0, 1):
+        p = patches(frames[some], quad, s, grid)
+        fit += (p @ flat.T).max(2) / 2
+    parts = [np.arange(i, min(i + step, len(frames))) for i in range(0, len(frames), step)]
+    # per stretch the mean of the better half: a player hides the board in the others
+    q = np.stack([np.sort(fit[(some >= p[0]) & (some <= p[-1])], 0)[-max(1, len(p) // 4):].mean(0) for p in parts])
+    q -= 0.002 * np.abs(np.array(grid)).sum(1)
+    move = 0.03 * (np.abs(np.array(grid)[:, None] - np.array(grid)[None]).sum(2) > 0)
+    v, back = q[0], []
+    for row in q[1:]:
+        c = v[None] - move
+        back.append(c.argmax(1))
+        v = c.max(1) + row
+    k = int(v.argmax())
+    way = [k]
+    for b in reversed(back):
+        way.append(k := int(b[k]))
+    out = np.empty((len(frames), 2))
+    for p, k in zip(parts, reversed(way)):
+        out[p] = np.array(grid[k]) * unit
+    return out
+
+
 def decode(sim, need: float, finals):
-    """Most likely score per frame, and how well it fits."""
+    """Most likely score per frame, and how well it fits. After a point the
+    score stays for at least GAP frames: a rally takes its time."""
     ev = [np.maximum(8 * (s - need), -1.5) for s in sim]
     n, k = sim[0].shape
     none, step = -1e9, 3.0
-    v = np.full((k, k), none)
-    v[0, 0] = 0
-    back = np.empty((n, k, k), np.int8)
+    v = np.full((GAP, k, k), none)                   # frames since the last point, the score
+    v[-1, 0, 0] = 0
+    back = np.zeros((n, k, k), np.int8)              # how the point was made
+    stay = np.zeros((n, k, k), bool)                 # or the score was there for longer
     for i in range(n):
-        left, right = np.full((k, k), none), np.full((k, k), none)
-        left[1:], right[:, 1:] = v[:-1] - step, v[:, :-1] - step
-        c = np.stack([v, left, right])
-        back[i] = c.argmax(0)
-        v = c.max(0) + ev[0][i][:, None] + ev[1][i][None, :]
+        new = np.full_like(v, none)
+        if i:                                        # the first picture shows 0:0
+            left, right = new[0].copy(), new[0].copy()
+            left[1:], right[:, 1:] = v[-1][:-1] - step, v[-1][:, :-1] - step
+            back[i] = np.where(left >= right, 1, 2)
+            new[0] = np.maximum(left, right)
+        new[1:] = v[:-1]
+        stay[i] = v[-1] >= v[-2]
+        new[-1] = np.maximum(v[-1], v[-2])
+        v = new + (ev[0][i][:, None] + ev[1][i][None, :])[None]
     finals = [f for f in finals if max(f) < k]
-    a, b = max(finals, key=lambda f: v[f]) if finals else np.unravel_index(v.argmax(), v.shape)
+    end = v.max(0)
+    a, b = max(finals, key=lambda f: end[f]) if finals else np.unravel_index(end.argmax(), end.shape)
+    age = int(v[:, a, b].argmax())
     path = []
     for i in range(n - 1, -1, -1):
         path.append((int(a), int(b)))
-        a, b = a - (back[i][a, b] == 1), b - (back[i][a, b] == 2)
+        if age == 0:
+            a, b = (a - 1, b) if back[i][a, b] == 1 else (a, b - 1)
+            age = GAP - 1
+        elif age < GAP - 1 or not stay[i][a, b]:
+            age -= 1
     return path[::-1]
 
 
-def read_board(video: Path, quad, size: tuple[int, int], finals=()) -> dict:
-    """finals: possible results of the set; both orders are tried. Returns
+def read_board(video: Path, quad, size: tuple[int, int], finals=(), both: bool = True) -> dict:
+    """finals: possible results of the set, both: in either order. Returns
     points [[not before, not after, left, right], ...], visible (0..1), final."""
     frames, q = read_frames(video, quad, size)
-    finals = {f for a, b in finals for f in ((a, b), (b, a))}
+    finals = {f for a, b in finals for f in (((a, b), (b, a)) if both else ((a, b),))}
     drawn = templates()
     q = refine(frames, q, drawn)
-    pic = [patches(frames, q, s) for s in (0, 1)]
+    off = follow(frames, q, drawn)
+    places, which, many = np.unique(off, axis=0, return_inverse=True, return_counts=True)
+    if len(places) > 1:                          # pushed: fit the corners again where it stood longest
+        k = many.argmax()
+        q = refine(frames[which.ravel() == k], q + places[k], drawn)
+        off = follow(frames, q, drawn)
+    pic = [np.empty((len(frames), len(SHIFTS), TW * TH), np.float32) for _ in (0, 1)]
+    for o in np.unique(off, axis=0):
+        at = np.flatnonzero((off == o).all(1))
+        for s in (0, 1):
+            pic[s][at] = patches(frames[at], q + o, s)
     use, need = [drawn, drawn], FIRST
     for turn in range(5):
         fit = [np.stack([(p @ t.T).max((1, 2)) for t in tt], 1) for p, tt in zip(pic, use)]
@@ -145,7 +202,7 @@ def read_board(video: Path, quad, size: tuple[int, int], finals=()) -> dict:
         for s in (0, 1):                             # learn this board's digits from the clear frames
             new = []
             for k in range(len(drawn)):
-                idx = [i for i in range(len(path)) if path[i][s] == k and fit[s][i, k] > need]
+                idx = [i for i in range(len(path)) if path[i][s] == k and fit[s][i, k] > max(need, fit[s][i].max() - LEARN)]
                 if len(idx) >= 3:
                     best = [pic[s][i][(pic[s][i] @ use[s][k].T).max(1).argmax()] for i in idx]
                     new.append(np.repeat(norm(np.median(best, 0))[None], drawn.shape[1], 0))
@@ -166,6 +223,138 @@ def read_board(video: Path, quad, size: tuple[int, int], finals=()) -> dict:
                 y += 1
             points.append([x / FPS, y / FPS, *path[i]])
     return {"points": points, "visible": round(float(seen.mean()), 2), "final": list(path[-1])}
+
+
+def find_places(video: Path, size: tuple[int, int], duration: float, frames: int = 22) -> list[tuple[float, list]]:
+    """Places where two numbers stand side by side and change during the
+    video: (score, corners in 0..1), best first. A wall may look like one
+    digit all the time, but only a scoreboard shows many different ones."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import cv2
+    w, h = size
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-discard:v", "nokey", "-i", str(video), "-an", "-vf",
+                        f"fps={frames / max(duration, 1):.6f},scale={w}:{h}", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, **NO_WINDOW)
+    a = np.frombuffer(r.stdout, np.uint8)
+    n = len(a) // (w * h * 3)
+    if r.returncode or n < 4:
+        raise RuntimeError(r.stderr.decode(errors="replace").strip()[-300:] or "keine Bilder gelesen")
+    colour = [f.max(2) - f.min(2) for f in a[:n * w * h * 3].reshape(n, h, w, 3)]
+    drawn = templates()[:10, 0].reshape(10, TH, TW)
+    drawn = (drawn - drawn.min((1, 2), keepdims=True)).astype(np.float32)
+    dw, dh, full = 8, 12, 1 + 2 * MARGIN                 # size of a digit in the shrunken pictures
+
+    def search(job):
+        height, shear = job
+        f = dh / height
+        pics = [cv2.resize(c, None, fx=f, fy=f, interpolation=cv2.INTER_AREA).astype(np.float32) for c in colour]
+        slope = -0.1 * np.sign(shear)                    # the row rises towards the far side
+        off = np.array([max(0, -shear) * dh, max(0, -slope) * dw])
+        m = np.float32([[dw * full / TW, shear * dh * full / TH, off[0]], [slope * dw * full / TW, dh * full / TH, off[1]]])
+        box = (int(np.ceil(dw * full + abs(shear) * dh)), int(np.ceil(dh * full + abs(slope) * dw)))
+        if any(p.shape[0] <= box[1] or p.shape[1] <= box[0] + 3 * dw for p in pics):
+            return []
+        total = 0
+        for d in drawn:                                  # second best fit of every digit over time
+            t, first, second = cv2.warpAffine(d, m, box), None, None
+            for p in pics:
+                x = cv2.matchTemplate(p, t, cv2.TM_CCOEFF_NORMED)
+                if first is None:
+                    first, second = x, np.full_like(x, -1)
+                else:
+                    second = np.maximum(second, np.minimum(first, x))
+                    first = np.maximum(first, x)
+            total = total + np.clip(second, 0, 1)
+        total /= len(drawn)
+        out = []
+        for gap in (2.2, 2.5, 2.8):                      # distance of the numbers in digit widths
+            dx = round(gap * dw)
+            for dy in range(round(slope * dx * 0.7) - 1, round(slope * dx * 0.7) + 2):
+                up, down = max(0, -dy), max(0, dy)
+                both = np.minimum(total[up:total.shape[0] - down, :-dx], total[down:total.shape[0] - up, dx:])
+                y, x = np.unravel_index(both.argmax(), both.shape)
+                mid = m[:, :2] @ (TW / 2, TH / 2) + m[:, 2] + (x, y + up)
+                row = np.array([dx, dy]) / (1 - CARD)    # the marked row, seen from the middle of the left number
+                left, tall = mid - row * CARD / 2, np.array([shear * dh, dh]) / 2
+                quad = np.array([left - tall, left + row - tall, left + row + tall, left + tall]) / f / size
+                out.append((float(both[y, x]), np.clip(quad, 0, 1).tolist()))
+        return out
+
+    threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+        with ThreadPoolExecutor(min(6, os.cpu_count() or 2)) as pool:
+            jobs = [(height, shear) for height in (20, 26, 34, 44) for shear in (-0.35, 0, 0.35)]
+            found = sorted((c for cs in pool.map(search, jobs) for c in cs), key=lambda c: -c[0])
+    finally:
+        cv2.setNumThreads(threads)
+    best: list[tuple[float, list]] = []
+    for score, quad in found:                            # one per place
+        mid = np.mean(quad, 0) * size
+        if all(np.linalg.norm(mid - np.mean(q, 0) * size) > 40 for _, q in best):
+            best.append((score, quad))
+    return best
+
+
+def finished(a: int, b: int) -> bool:
+    return max(a, b) >= 11 and abs(a - b) >= 2
+
+
+def side_of(final, results) -> str | None:
+    """Which player has the left number, judged by the reported set results.
+    The report may be wrong, so the nearest one counts, if it is close and
+    clearly nearer than with the players the other way round."""
+    a, b = final
+    top = min((abs(a - x) + abs(b - y) for x, y in results), default=99)
+    bottom = min((abs(a - y) + abs(b - x) for x, y in results), default=99)
+    if top == bottom or min(top, bottom) > 3 or (min(top, bottom) and len(results) > 1):
+        return None
+    return "top" if top < bottom else "bottom"
+
+
+def far(final, results) -> int:
+    a, b = final
+    return min((min(abs(a - x) + abs(b - y), abs(a - y) + abs(b - x)) for x, y in results), default=0)
+
+
+def plausible(res: dict, visible: float = 0.25) -> bool:
+    """Read without knowing the result: does it look like a set?"""
+    pts = res["points"]
+    if res["visible"] < visible or max(res["final"]) < 9:
+        return False
+    seen = [p[1] for p in pts]                           # points need time: not five within 15 s
+    return sum(b - a < 15 for a, b in zip(seen, seen[4:])) <= 1
+
+
+def try_board(video: Path, quad, size: tuple[int, int], finals=(), visible: float = 0.25) -> dict | None:
+    """What the board at this place shows, or None if that is not a set. The
+    known result only helps when the board does not show a finished set,
+    e.g. because the last point is hidden; otherwise the board is right."""
+    res = read_board(video, quad, size)
+    if not plausible(res, visible):
+        return None
+    a, b = res["final"]
+    if not finished(a, b):
+        more = [f for x, y in finals for f in ((x, y), (y, x)) if f[0] >= a and f[1] >= b and sum(f) - a - b <= 2]
+        if more:
+            known = read_board(video, quad, size, more, both=False)
+            res = known if plausible(known, visible) else res
+    return {"quad": quad, **res}
+
+
+def find_board(video: Path, size: tuple[int, int], duration: float, finals=()) -> dict | None:
+    """Search the whole picture for a scoreboard and read it. A place that
+    does not fit the reported result is only taken if no other one does."""
+    other = None
+    for score, quad in find_places(video, size, duration)[:3]:
+        if score < 0.5:
+            break
+        if res := try_board(video, quad, size, finals):
+            if far(res["final"], finals) <= 3:
+                return res
+            other = other or (res if finished(*res["final"]) else None)
+    return other
 
 
 if __name__ == "__main__":

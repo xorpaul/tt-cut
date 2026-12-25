@@ -944,7 +944,8 @@ def write_sample(folder: Path, video: Path, truth: list[tuple[float, float]], zo
 
 
 def review(videos: list[Path], p: Params, zones: dict, training: Path, expected: list[tuple[int, int]],
-           hwaccel: str, open_browser: bool = True, port: int = 0, names=("oben", "unten")) -> str:
+           hwaccel: str, open_browser: bool = True, port: int = 0, names=("oben", "unten"),
+           find_board: bool = False, need_board: bool = False) -> str:
     """Correct the detected rallies in the browser. Every change is stored in
     <video>.ttcut.review.json; videos marked as checked also get labels
     (<video>.truth.csv) and a training sample. Returns 'cut' or 'close'."""
@@ -965,7 +966,7 @@ def review(videos: list[Path], p: Params, zones: dict, training: Path, expected:
         rallies = old["rallies"] if old else read_labels(labels) if labels.exists() else found
         items.append({"path": v, "name": v.name, "duration": dur, "detected": found, "rallies": rallies,
                       "done": bool(old and old["done"]), "points": pts, "threshold": th,
-                      "names": list(names), "size": (small, 2 * round(h * small / w / 2)),
+                      "names": list(names), "need_board": need_board, "size": (small, 2 * round(h * small / w / 2)),
                       "results": [expected[videos.index(v)]] if len(expected) == len(videos) else expected,
                       "scores": [[round(r["t"], 2), round(r["score"], 3)] for r in rows],
                       "doubtful": doubtful(rows, phases, th) if det else []})
@@ -1008,7 +1009,7 @@ def review(videos: list[Path], p: Params, zones: dict, training: Path, expected:
             sample_path(training, v).unlink(missing_ok=True)
 
     try:
-        return serve(items, save, hwaccel_args(hwaccel), open_browser, port)
+        return serve(items, save, hwaccel_args(hwaccel), open_browser, port, find_board)
     finally:
         pool.shutdown()
 
@@ -1274,21 +1275,26 @@ def board_left(board: dict, results) -> str | None:
     on the review page, else the one whose set result it shows."""
     if board.get("left") in ("top", "bottom"):
         return board["left"]
-    a, b = board["final"]
-    sides = {side for r in results for side, f in (("top", (a, b)), ("bottom", (b, a))) if tuple(r) == f}
-    return sides.pop() if len(sides) == 1 else None
+    from board import side_of
+    return side_of(board["final"], results)
 
 
 def points_from_boards(plans: list[SetPlan], expected: list[tuple[int, int]]) -> tuple[list[str], list[str]]:
     """The point sequence (T/B) of every set as read from the scoreboard in
     the hall, and what is missing for it."""
-    from review import board_path
+    from review import BOARD_VERSION, board_path
     seqs, problems = [], []
     for n, plan in enumerate(plans, 1):
         name = f"Satz {n} ({plan.video.name})"
         seqs.append("")
         try:
             board = json.loads(board_path(plan.video).read_text(encoding="utf-8"))
+            if board.get("none"):
+                raise FileNotFoundError
+            if board.get("version") != BOARD_VERSION:
+                problems.append(f"{name}: Tafel mit einer älteren Version gelesen. Bitte „Schnitt prüfen…“ einmal öffnen, "
+                                "dann wird sie neu gelesen")
+                continue
             pts = board["points"]
             left = board_left(board, [expected[n - 1]] if len(expected) == len(plans) else expected)
         except FileNotFoundError:
@@ -1359,8 +1365,8 @@ def burn_scoreboard(plans: list[SetPlan], match_file: Path, output: Path, encode
     match = load_match(match_file)
     if title:
         match.title = title
-    if sets:
-        match.sets = sets
+    if sets:                                     # the board counts, not the reported results
+        match.sets, match.set_scores = sets, None
 
     def run(clips: list[Clip], joined: Path, tmp: Path) -> None:
         vw, vh, total = probe_video(joined)
@@ -1904,6 +1910,8 @@ def main() -> None:
                                      "videos without labels count with their number of points")
 
     rv = sub.add_parser("review", help="correct the detected rallies in the browser")
+    rv.add_argument("--find-board", action="store_true", help="look for a scoreboard standing in the picture and read it")
+    rv.add_argument("--need-board", action="store_true", help="finish only when the scoreboards are read")
     rv.add_argument("--top", default="Spieler oben", help="name of the player on top of the scoreboard")
     rv.add_argument("--bottom", default="Spieler unten", help="name of the other player")
     rv.add_argument("videos", type=Path, nargs="+", help="analysed videos")
@@ -1998,7 +2006,7 @@ def main() -> None:
         det = load_detector(args.detector)
         action = review(args.videos, params_from(args), det["zones"] if det else load_zones(args.zones), args.training,
                         parse_set_scores(args.expect) if args.expect else [], args.hwaccel, not args.no_browser,
-                        args.port, (args.top, args.bottom))
+                        args.port, (args.top, args.bottom), args.find_board, args.need_board)
         REP.event("review", action=action)
         REP.close()
     elif args.cmd == "improve":
@@ -2106,7 +2114,11 @@ def cut_or_run(args, default_csv) -> None:
         sets, problems = points_from_boards(plans, expected)
         for n, (plan, seq) in enumerate(zip(plans, sets), 1):
             if seq:
-                print(f"Satz {n}: Spielstand von der Anzeigetafel, {seq.count('T')}:{seq.count('B')}", file=sys.stderr)
+                t, b = seq.count("T"), seq.count("B")
+                off = len(expected) == len(plans) and (t, b) != tuple(expected[n - 1])
+                print(f"Satz {n}: Spielstand von der Anzeigetafel, {t}:{b}"
+                      + (f" (im Spielbericht {expected[n - 1][0]}:{expected[n - 1][1]}, es gilt die Tafel)" if off else ""),
+                      file=sys.stderr)
         if problems and not getattr(args, "dry_run", False):
             sys.exit("Scoreboard nicht möglich:\n  " + "\n  ".join(problems))
         for pr in problems:

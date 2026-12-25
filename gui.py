@@ -67,6 +67,7 @@ DEFAULTS = {
     "first_server": "",
     "best_of": "5",
     "points": "",
+    "find_board": True,
     "scoreboard_pos": "tl",
     "scoreboard_width": "0.35",
     "device": "auto",
@@ -93,6 +94,9 @@ DEFAULTS = {
 # --------------------------------------------------------------------------
 # pure logic (testable without a display)
 # --------------------------------------------------------------------------
+
+CORNERS = {"tl": "oben links", "tr": "oben rechts", "bl": "unten links", "br": "unten rechts"}
+
 
 def title_for(cfg: dict) -> str:
     parts = [cfg.get("event", "").strip(), cfg.get("game", "").strip()]
@@ -289,7 +293,12 @@ def match_dict(cfg: dict) -> dict:
 
 def board_missing(videos: list[str]) -> list[str]:
     """Videos whose scoreboard in the hall has not been read yet."""
-    return [v for v in videos if not Path(v).with_suffix(".ttcut.board.json").is_file()]
+    def read(v: str) -> bool:
+        try:
+            return "points" in json.loads(Path(v).with_suffix(".ttcut.board.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+    return [v for v in videos if not read(v)]
 
 
 def validate(cfg: dict, before_review: bool = False) -> list[str]:
@@ -388,6 +397,10 @@ def review_commands(cfg: dict) -> list[list[str]]:
     scores = match_dict(cfg)["set_scores"]
     if scores:
         cmd += ["--expect", ",".join(scores)]
+    if cfg.get("find_board"):
+        cmd.append("--find-board")
+    if cfg.get("scoreboard") and not points_lines(cfg["points"]):
+        cmd.append("--need-board")                    # the burnt-in score comes from it
     for side in ("top", "bottom"):
         if cfg.get(side, "").strip():
             cmd += [f"--{side}={cfg[side].strip()}"]
@@ -860,13 +873,21 @@ def main() -> None:
     ttk.Combobox(fs, textvariable=v["best_of"], values=["3", "5", "7"], width=4,
                  state="readonly").grid(row=0, column=4, sticky="w", padx=4)
     ttk.Label(fs, text="Position:").grid(row=0, column=5, sticky="e")
-    ttk.Combobox(fs, textvariable=v["scoreboard_pos"], values=["tl", "tr", "bl", "br"], width=4,
-                 state="readonly").grid(row=0, column=6, sticky="w", padx=4)
-    ttk.Label(fs, text="Punktfolge: leer lassen, wenn die Anzeigetafel im Bild ist (in „Schnitt prüfen…“ markieren).\n"
+    corner = ttk.Combobox(fs, values=list(CORNERS.values()), width=12, state="readonly")
+    corner.grid(row=0, column=6, sticky="w", padx=4)
+    corner.set(CORNERS.get(v["scoreboard_pos"].get(), CORNERS["tl"]))
+
+    def pick_corner(_e=None):
+        v["scoreboard_pos"].set(list(CORNERS)[corner.current()])
+        corner.selection_clear()
+    corner.bind("<<ComboboxSelected>>", pick_corner)
+    ttk.Checkbutton(fs, text="Anzeigetafel im Bild automatisch suchen (bei „Schnitt prüfen…“)", variable=v["find_board"]).grid(
+        row=1, column=0, columnspan=7, sticky="w", pady=(4, 0))
+    ttk.Label(fs, text="Punktfolge: leer lassen, wenn die Anzeigetafel im Bild ist.\n"
                        "Sonst eine Zeile pro Satz: T = oben gewinnt den Ballwechsel, B = unten").grid(
-        row=1, column=0, columnspan=7, sticky="w", pady=(6, 0))
+        row=2, column=0, columnspan=7, sticky="w", pady=(6, 0))
     points = tk.Text(fs, height=5, font=("Consolas", 10))
-    points.grid(row=2, column=0, columnspan=7, sticky="ew")
+    points.grid(row=3, column=0, columnspan=7, sticky="ew")
     points.insert("1.0", cfg.get("points", ""))
     fs.columnconfigure(6, weight=1)
 
