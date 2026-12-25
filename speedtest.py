@@ -18,7 +18,7 @@ import threading
 import time
 from pathlib import Path
 
-from ttcut import burn_args, encoder_args
+from ttcut import BOARD_INPUT, burn_args, encoder_args
 
 QUIET = {"creationflags": 0x08000000} if os.name == "nt" else {}    # CREATE_NO_WINDOW
 MAX_WALL = 25.0             # seconds per test; a slow one is stopped, its speed is known by then
@@ -66,7 +66,7 @@ def cases(video: Path, start: float, seconds: float, board: tuple[int, int], enc
 
     def burn(enc: str) -> list[str]:
         gpu = enc.endswith("_nvenc")
-        args = burn_args(str(video), *board, enc, "none", gpu)
+        args = burn_args(str(video), [(BOARD_INPUT, *board)], enc, "none", gpu)
         i = args.index("-i")
         return [*args[:i], *cut, *args[i:], f"test_{enc}.mp4"]
     out = [{"key": "decode", "label": "Nur Video lesen (Dekodierung)", "args": [*src, "-an", "-f", "null", "-"]},

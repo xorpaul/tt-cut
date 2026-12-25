@@ -36,6 +36,7 @@ All notable changes to this project are documented in this file. The format is b
 - Scoreboard: the square next to the name fades from the main colour of the jersey to black; the GUI has a colour field per player, until now it always used the default colours.
 - YouTube title and description for league matches ("YouTube…" in the GUI, `report.py --youtube`): teams, players with QTTR, league and date. The QTTR is the one of the match day when it can be known, otherwise the one from the line-up of the half season; the window says which.
 - `youtube.py`: uploads the finished video as a private video with title and description (own Google Cloud project needed, see README); the GUI offers it after burning in the scoreboard of a league match, and at any time for any video file, also after a restart.
+- Logo: `--logo`, `--logo-height`, `--logo-pos` burn a picture into a corner of the video, with or without the scoreboard; in the GUI with size and corner in the preview. The channel logo `stehtischtennis.png` is the default.
 - GUI: menu "Debug" with the debug logs and a new speed test (`speedtest.py`, also next to "GPU erkennen"): measures decoding, H.264, HEVC and the scoreboard burn-in on some seconds of the video, shows the load of the graphics card and says what is slow.
 - Scoreboard: width and height are always even, whatever size is chosen.
 - GUI: scoreboard preview on a frame from anywhere in the video, with the size in percent of the video width, the corner, and the jersey colours picked by clicking on the jersey.

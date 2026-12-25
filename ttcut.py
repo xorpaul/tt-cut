@@ -1280,21 +1280,26 @@ def encoder_args(encoder: str, on_gpu: bool = False) -> list[str]:
     return ["-c:v", encoder, *presets.get(encoder, []), *([] if on_gpu else ["-pix_fmt", "yuv420p"])]
 
 
-def burn_args(joined: str, x: int, y: int, encoder: str, hwaccel: str, gpu: bool) -> list[str]:
-    """ffmpeg inputs, filter and encoder for the scoreboard. gpu: the frames
-    never leave the graphics card (NVDEC, overlay_cuda, NVENC), otherwise
-    every frame is copied to the CPU for the overlay."""
-    board = ["-f", "concat", "-safe", "0", "-i", "scoreboard.txt"]
-    colour = "[1:v]scale=out_color_matrix=bt709:out_range=tv,format=yuva420p"
-    if gpu:
-        return ["-init_hw_device", "cuda=gpu", "-filter_hw_device", "gpu",
-                "-hwaccel", "cuda", "-hwaccel_device", "gpu", "-hwaccel_output_format", "cuda",
-                "-extra_hw_frames", "8", "-i", joined, *board, "-filter_complex",
-                f"{colour},hwupload_cuda[s];[0:v]scale_cuda=format=yuv420p[b];"
-                f"[b][s]overlay_cuda=x={x}:y={y}:eof_action=repeat[v]",
-                "-map", "[v]", *encoder_args(encoder, on_gpu=True)]
-    return [*hwaccel_args(hwaccel), "-i", joined, *board, "-filter_complex",
-            f"{colour}[s];[0:v][s]overlay={x}:{y}:eof_action=repeat[v]", "-map", "[v]", *encoder_args(encoder)]
+BOARD_INPUT = ["-f", "concat", "-safe", "0", "-i", "scoreboard.txt"]
+
+
+def burn_args(joined: str, layers: list[tuple[list[str], int, int]], encoder: str, hwaccel: str,
+              gpu: bool) -> list[str]:
+    """ffmpeg inputs, filter and encoder to draw pictures into the video.
+    layers: input arguments and position (x, y) of each picture. gpu: the
+    frames never leave the graphics card (NVDEC, overlay_cuda, NVENC),
+    otherwise every frame is copied to the CPU for the overlay."""
+    graph = ["[0:v]scale_cuda=format=yuv420p[v0]"] if gpu else []
+    last = "v0" if gpu else "0:v"
+    for i, (_, x, y) in enumerate(layers, 1):
+        graph.append(f"[{i}:v]scale=out_color_matrix=bt709:out_range=tv,format=yuva420p"
+                     + (",hwupload_cuda" if gpu else "") + f"[p{i}]")
+        graph.append(f"[{last}][p{i}]overlay{'_cuda' if gpu else ''}=x={x}:y={y}:eof_action=repeat[v{i}]")
+        last = f"v{i}"
+    source = ["-init_hw_device", "cuda=gpu", "-filter_hw_device", "gpu", "-hwaccel", "cuda", "-hwaccel_device", "gpu",
+              "-hwaccel_output_format", "cuda", "-extra_hw_frames", "8"] if gpu else hwaccel_args(hwaccel)
+    return [*source, "-i", joined, *(a for inp, _, _ in layers for a in inp), "-filter_complex", ";".join(graph),
+            "-map", f"[{last}]", *encoder_args(encoder, on_gpu=gpu)]
 
 
 def gpu_works(args: list[str], cwd: Path) -> bool:
@@ -1306,7 +1311,7 @@ def gpu_works(args: list[str], cwd: Path) -> bool:
     except (OSError, subprocess.SubprocessError) as e:
         err = str(e)
     if err:
-        print(f"Scoreboard: Einbrennen ganz auf der Grafikkarte geht hier nicht, nehme den langsameren Weg ({err})",
+        print(f"Einbrennen ganz auf der Grafikkarte geht hier nicht, nehme den langsameren Weg ({err})",
               file=sys.stderr)
     REP.event("burn_gpu", ok=not err, error=err)
     return not err
@@ -1350,7 +1355,7 @@ def cut(plans: list[SetPlan], output: Path, keep_clips: bool, overlay=None, titl
     """Cut the segments of all sets (numbered across all videos, each one a
     chapter) and join them with stream copy. With overlay (a callable getting
     the clip list, the joined file and the temp dir) the joined video is
-    re-encoded with the scoreboard burnt in."""
+    re-encoded with the scoreboard and/or logo burnt in."""
     check_space(plans, output.resolve().parent)
     tmp = Path(tempfile.mkdtemp(prefix="ttcut-", dir=output.resolve().parent))
     if not keep_clips:
@@ -1551,20 +1556,21 @@ def encode_with_progress(cmd: list[str], total: float, cwd: Path) -> None:
         raise subprocess.CalledProcessError(rc, cmd)
 
 
-def burn_scoreboard(plans: list[SetPlan], match_file: Path, output: Path, encoder: str, hwaccel: str,
-                    width_ratio: float, position: str, font: str | None, font_bold: str | None,
-                    title: str | None = None, sets: list[str] | None = None):
-    """Returns the overlay callable for cut()."""
-    from scoreboard import Renderer, board_place, load_match
+def burn_in(plans: list[SetPlan], output: Path, encoder: str, hwaccel: str, match_file: Path | None = None,
+            width_ratio: float = 0.35, position: str = "tl", font: str | None = None, font_bold: str | None = None,
+            title: str | None = None, sets: list[str] | None = None,
+            logo: tuple[Path, float, str] | None = None):
+    """Returns the overlay callable for cut(): scoreboard (with match_file)
+    and/or logo (file, part of the video height, corner)."""
+    from scoreboard import Renderer, board_place, load_logo, load_match
 
-    match = load_match(match_file)
-    if title:
+    match = load_match(match_file) if match_file else None
+    if match and title:
         match.title = title
-    if sets:                                     # the board counts, not the reported results
+    if match and sets:                           # the board counts, not the reported results
         match.sets, match.set_scores = sets, None
 
-    def run(clips: list[Clip], joined: Path, tmp: Path) -> None:
-        vw, vh, total = probe_video(joined)
+    def scoreboard(clips: list[Clip], tmp: Path, vw: int, vh: int, total: float) -> tuple[list[str], int, int]:
         events = scoreboard_events(plans, match, clips)
         r = Renderer(match, round(vw * width_ratio), font, font_bold)
         cache: dict = {}
@@ -1577,17 +1583,26 @@ def burn_scoreboard(plans: list[SetPlan], match_file: Path, output: Path, encode
             lines.append(f"file '{cache[state].name}'\nduration {max(0.001, end - t):.3f}\n")
         lines.append(f"file '{cache[events[-1][1]].name}'\n")   # concat demuxer: repeat the last one
         (tmp / "scoreboard.txt").write_text("".join(lines))
-
-        sw, sh = r.size()
-        x, y = board_place(vw, vh, sw, sh, position)
-        fast = encoder.endswith("_nvenc") and gpu_works(burn_args(joined.name, x, y, encoder, hwaccel, True), tmp)
-        print(f"burning in scoreboard ({len(events)} score changes) with {encoder}"
-              + (", everything on the graphics card" if fast else ""), file=sys.stderr)
         REP.event("scoreboard", events=[{"t": round(t, 3), "score": f"{st.top_points}:{st.bottom_points}",
                                          "games": f"{st.top_games}:{st.bottom_games}", "server": st.server,
                                          "flag": st.flag} for t, st in events])
+        return BOARD_INPUT, *board_place(vw, vh, *r.size(), position)
+
+    def run(clips: list[Clip], joined: Path, tmp: Path) -> None:
+        vw, vh, total = probe_video(joined)
+        layers = []
+        if match:
+            layers.append(scoreboard(clips, tmp, vw, vh, total))
+        if logo:
+            img = load_logo(logo[0], vh, logo[1])
+            img.save(tmp / "logo.png")
+            layers.append((["-i", "logo.png"], *board_place(vw, vh, *img.size, logo[2])))
+        fast = encoder.endswith("_nvenc") and gpu_works(burn_args(joined.name, layers, encoder, hwaccel, True), tmp)
+        what = " and ".join(w for w, on in (("scoreboard", match), ("logo", logo)) if on)
+        print(f"burning in {what} with {encoder}" + (", everything on the graphics card" if fast else ""),
+              file=sys.stderr)
         encode_with_progress(["ffmpeg", "-v", "error", "-nostats", "-progress", "pipe:1", "-y",
-                              *burn_args(joined.name, x, y, encoder, hwaccel, fast),
+                              *burn_args(joined.name, layers, encoder, hwaccel, fast),
                               "-map", "0:a?", "-map_chapters", "0", "-map_metadata", "0",
                               "-c:a", "copy", "-movflags", "+faststart", str(output.resolve())],
                              total, tmp)
@@ -1899,7 +1914,7 @@ def add_scoreboard(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--title", help="event/match title, stored in the output and shown on the scoreboard")
     ap.add_argument("--expect", help="real set scores to check the detection against, e.g. '9:11,10:12,11:9'; "
                                      "default: set_scores from the match file")
-    g = ap.add_argument_group("scoreboard (burnt in, needs re-encoding)")
+    g = ap.add_argument_group("scoreboard and logo (burnt in, needs re-encoding)")
     g.add_argument("--scoreboard", type=Path, metavar="MATCH.json",
                    help="burn in a scoreboard; the file names the players and who won each rally")
     g.add_argument("--encoder", default="libx264",
@@ -1907,6 +1922,9 @@ def add_scoreboard(ap: argparse.ArgumentParser) -> None:
     g.add_argument("--scoreboard-width", type=float, default=0.35, help="width as part of the video width")
     g.add_argument("--scoreboard-pos", choices=["tl", "tr", "bl", "br"], default="tl",
                    help="corner: top/bottom + left/right")
+    g.add_argument("--logo", type=Path, metavar="PNG", help="burn in a logo, with or without a scoreboard")
+    g.add_argument("--logo-height", type=float, default=0.15, help="height as part of the video height")
+    g.add_argument("--logo-pos", choices=["tl", "tr", "bl", "br"], default="br", help="corner of the logo")
     g.add_argument("--font", help="regular font file (default: Helvetica-like system font)")
     g.add_argument("--font-bold", help="bold font file")
     if not any(a.dest == "hwaccel" for a in ap._actions):
@@ -2263,6 +2281,10 @@ def cut_or_run(args, default_csv) -> None:
     p = params_from(args)
     title = args.title
     expected = parse_set_scores(args.expect) if args.expect else []
+    if args.logo and not args.logo.is_file():    # say so before hours of work
+        sys.exit(f"Logo nicht gefunden: {args.logo}")
+    if args.logo and args.scoreboard and args.logo_pos == args.scoreboard_pos:
+        sys.exit("Logo und Scoreboard liegen in derselben Ecke (--logo-pos, --scoreboard-pos)")
     match = None
     if args.scoreboard:
         from scoreboard import load_match
@@ -2328,9 +2350,10 @@ def cut_or_run(args, default_csv) -> None:
     if getattr(args, "dry_run", False):
         return
     overlay = None
-    if args.scoreboard:
-        overlay = burn_scoreboard(plans, args.scoreboard, args.output, args.encoder, args.hwaccel,
-                                  args.scoreboard_width, args.scoreboard_pos, args.font, args.font_bold, title, sets)
+    if args.scoreboard or args.logo:
+        overlay = burn_in(plans, args.output, args.encoder, args.hwaccel, args.scoreboard, args.scoreboard_width,
+                          args.scoreboard_pos, args.font, args.font_bold, title, sets,
+                          (args.logo, args.logo_height, args.logo_pos) if args.logo else None)
     cut(plans, args.output, args.keep_clips, overlay, title,
         Sound(args.audio, args.denoise, args.volume))
     size = args.output.stat().st_size if args.output.exists() else None

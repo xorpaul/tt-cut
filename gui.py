@@ -74,6 +74,10 @@ DEFAULTS = {
     "find_board": True,
     "scoreboard_pos": "tl",
     "youtube_client": "",
+    "logo": False,
+    "logo_file": str(APP_DIR / "stehtischtennis.png"),
+    "logo_height": "0.15",
+    "logo_pos": "br",
     "scoreboard_width": "0.35",
     "device": "auto",
     "hwaccel": "none",
@@ -303,14 +307,19 @@ def main_color(pixels: list[tuple[int, int, int]]) -> str:
 
 
 def board_preview(frame, cfg: dict, percent: int):
-    """The frame (PIL image) with the scoreboard as it is burnt in, at a score
-    that shows everything: title, GAME POINT tab, serve triangle."""
-    from scoreboard import Match, Renderer, State, board_place
+    """The frame (PIL image) with scoreboard and logo as they are burnt in, at
+    a score that shows everything: title, GAME POINT tab, serve triangle."""
+    from scoreboard import Match, Renderer, State, board_place, load_logo
+    out = frame.convert("RGB")
+    if cfg["logo"] and Path(cfg["logo_file"]).is_file():
+        logo = load_logo(Path(cfg["logo_file"]), out.height, float(cfg["logo_height"]))
+        out.paste(logo, board_place(*out.size, *logo.size, cfg["logo_pos"]), logo)
+        if not cfg["scoreboard"]:
+            return out
     d = match_dict(cfg)
     r = Renderer(Match(d["top"], d["bottom"], d["top_color"], d["bottom_color"], "top", d["best_of"], [], d["title"]),
                  round(frame.width * percent / 100))
     board = r.image(State(10, 8, 1, 0, d["first_server"] or "top", "GAME POINT"))
-    out = frame.convert("RGB")
     out.paste(board, board_place(*out.size, *board.size, cfg["scoreboard_pos"]), board)
     return out
 
@@ -359,6 +368,11 @@ def validate(cfg: dict, before_review: bool = False) -> list[str]:
     for s in match_dict(cfg)["set_scores"]:
         if not re.fullmatch(r"\d+:\d+", s):
             errs.append(f"Satzergebnis {s!r} ungültig, erwartet z. B. 11:9")
+    if cfg["logo"]:
+        if not Path(cfg["logo_file"]).is_file():
+            errs.append(f"Logo nicht gefunden: {cfg['logo_file']}")
+        if cfg["scoreboard"] and cfg["logo_pos"] == cfg["scoreboard_pos"]:
+            errs.append("Logo und Scoreboard liegen in derselben Ecke, bitte eine andere wählen.")
     if cfg["scoreboard"]:
         lines = points_lines(cfg["points"])
         if cfg["first_server"] not in ("top", "bottom"):
@@ -391,8 +405,12 @@ def build_command(cfg: dict, match_file: Path | None, dry_run: bool = False) -> 
     if scores:
         args += ["--expect", ",".join(scores)]
     if cfg["scoreboard"] and match_file:
-        args += ["--scoreboard", str(match_file), "--encoder", cfg["encoder"],
+        args += ["--scoreboard", str(match_file),
                  "--scoreboard-pos", cfg["scoreboard_pos"], "--scoreboard-width", cfg["scoreboard_width"]]
+    if cfg["logo"] and not dry_run:
+        args += ["--logo", cfg["logo_file"], "--logo-height", cfg["logo_height"], "--logo-pos", cfg["logo_pos"]]
+    if (cfg["scoreboard"] and match_file) or (cfg["logo"] and not dry_run):
+        args += ["--encoder", cfg["encoder"]]
     if cfg.get("audio", "keep") != "keep":
         args += ["--audio", cfg["audio"]]
     if cfg.get("denoise"):
@@ -938,7 +956,7 @@ def main() -> None:
     match_box.bind("<<ComboboxSelected>>", apply_match)
 
     # scoreboard
-    fs = ttk.LabelFrame(left, text="Scoreboard ins Video einbrennen (kodiert neu)", padding=6)
+    fs = ttk.LabelFrame(left, text="Scoreboard und Logo ins Video einbrennen (kodiert neu)", padding=6)
     fs.pack(fill="x")
     ttk.Checkbutton(fs, text="aktiv", variable=v["scoreboard"]).grid(row=0, column=0, sticky="w")
     ttk.Label(fs, text="Erster Aufschlag:").grid(row=0, column=1, sticky="e")
@@ -978,9 +996,16 @@ def main() -> None:
     points.grid(row=3, column=0, columnspan=7, sticky="ew")
     points.insert("1.0", cfg.get("points", ""))
     fs.columnconfigure(6, weight=1)
+    flogo = ttk.Frame(fs)
+    flogo.grid(row=5, column=0, columnspan=7, sticky="ew", pady=(6, 0))
+    ttk.Checkbutton(flogo, text="Logo einblenden (auch ohne Scoreboard)", variable=v["logo"]).pack(side="left")
+    ttk.Button(flogo, text="…", width=3, command=lambda: v["logo_file"].set(filedialog.askopenfilename(
+        title="Logo (PNG, am besten mit durchsichtigem Hintergrund)",
+        filetypes=[("Bilder", "*.png *.PNG *.webp *.jpg *.jpeg")]) or v["logo_file"].get())).pack(side="right")
+    ttk.Entry(flogo, textvariable=v["logo_file"]).pack(side="left", fill="x", expand=True, padx=6)
     look = ttk.Frame(fs)
     look.grid(row=4, column=0, columnspan=7, sticky="w", pady=(6, 0))
-    ttk.Button(look, text="Vorschau im Video: Größe und Trikotfarben…",
+    ttk.Button(look, text="Vorschau im Video: Größe, Trikotfarben, Logo…",
                command=lambda: preview_board()).pack(side="left")
     size_lbl = ttk.Label(look)
     size_lbl.pack(side="left", padx=8)
@@ -1191,7 +1216,7 @@ def main() -> None:
             else:                       # the scoreboard may still be added elsewhere, e.g. with OBS
                 log("Titel, Beschreibung und Upload für YouTube: Knopf „YouTube…“ beim Spiel, auch später "
                     "und für ein anderes Video, z. B. aus OBS.")
-        launch([build_command(c, match_file, dry_run)], ProgressModel(c["scoreboard"], dry_run), done)
+        launch([build_command(c, match_file, dry_run)], ProgressModel(c["scoreboard"] or c["logo"], dry_run), done)
 
     def launch(cmds: list[list[str]], model, after=None):
         """Run the commands one after the other; stop at the first error.
@@ -1825,6 +1850,32 @@ def main() -> None:
         at = ttk.Label(bar, text="lade …")
         at.grid(row=1, column=2, columnspan=3, sticky="w", pady=(6, 0))
 
+        def logo_percent() -> int:
+            try:
+                return min(40, max(5, round(float(v["logo_height"].get()) * 100)))
+            except ValueError:
+                return 15
+
+        def resize_logo(value):
+            p = round(float(value))
+            logo_pct.configure(text=f"{p} % der Videohöhe")
+            if p != logo_percent():
+                v["logo_height"].set(f"{p / 100:.2f}")
+        ttk.Checkbutton(bar, text="Logo:", variable=v["logo"]).grid(row=2, column=0, sticky="w", pady=(6, 0))
+        ttk.Scale(bar, from_=5, to=40, length=300, value=logo_percent(), command=resize_logo).grid(
+            row=2, column=1, padx=4, pady=(6, 0))
+        logo_pct = ttk.Label(bar, text=f"{logo_percent()} % der Videohöhe")
+        logo_pct.grid(row=2, column=2, sticky="w", pady=(6, 0))
+        ttk.Label(bar, text="Ecke:").grid(row=2, column=3, padx=(12, 4), pady=(6, 0))
+        logo_place = ttk.Combobox(bar, values=list(CORNERS.values()), width=12, state="readonly")
+        logo_place.grid(row=2, column=4, pady=(6, 0))
+        logo_place.set(CORNERS.get(v["logo_pos"].get(), CORNERS["br"]))
+
+        def move_logo(_e=None):
+            v["logo_pos"].set(list(CORNERS)[logo_place.current()])
+            logo_place.selection_clear()
+        logo_place.bind("<<ComboboxSelected>>", move_logo)
+
         pick = ttk.Frame(win, padding=(8, 0, 8, 8))
         pick.pack(fill="x")
         ttk.Label(pick, text="Trikotfarbe: ins Trikot klicken für").pack(side="left")
@@ -1906,7 +1957,7 @@ def main() -> None:
 
         watched = [(v[k], v[k].trace_add("write", redraw)) for k in
                    ("scoreboard_width", "scoreboard_pos", "top_color", "bottom_color", "top", "bottom",
-                    "event", "game", "first_server")]
+                    "event", "game", "first_server", "scoreboard", "logo", "logo_file", "logo_height", "logo_pos")]
 
         def closed(e):
             if e.widget is win:

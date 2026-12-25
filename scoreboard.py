@@ -197,6 +197,18 @@ def board_place(vw: int, vh: int, sw: int, sh: int, position: str) -> tuple[int,
     return x // 2 * 2, y // 2 * 2
 
 
+def load_logo(path: Path, video_height: int, ratio: float):
+    """The logo without its transparent margin, `ratio` of the video height
+    high, with even width and height."""
+    from PIL import Image
+    img = Image.open(path).convert("RGBA")
+    box = img.getchannel("A").getbbox()
+    if box:
+        img = img.crop(box)
+    h = max(2, round(video_height * ratio / 2) * 2)
+    return img.resize((max(2, round(img.width * h / img.height / 2) * 2), h), Image.LANCZOS)
+
+
 class Renderer:
     """Draws the scoreboard in the style of tabletennis_scoreboard_obs: dark
     panel, square in the jersey colour fading to black and name per side, serve triangle, games on an
