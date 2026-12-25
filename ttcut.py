@@ -167,6 +167,43 @@ def run_ffmpeg(cmd: list[str], **kw) -> None:
         raise subprocess.CalledProcessError(r.returncode, cmd, stderr=r.stderr)
 
 
+class Watch:
+    """Progress of a step that only writes files: compares the bytes written
+    with the bytes expected, twice a second, in a thread of its own."""
+
+    def __init__(self, phase: str, expected: float, files):
+        self.phase, self.expected, self.files = phase, max(1.0, expected), files
+        self.info: dict = {}
+        self.over = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def size(self) -> int:
+        n = 0
+        for f in list(self.files()):
+            try:
+                n += os.stat(f).st_size
+            except OSError:
+                pass
+        return n
+
+    def run(self) -> None:
+        seen = [(time.time(), 0)]
+        while not self.over.wait(0.5):
+            now, n = time.time(), self.size()
+            seen = [x for x in seen if now - x[0] < 15] + [(now, n)]     # speed of the last 15 s
+            rate = (n - seen[0][1]) / max(0.1, now - seen[0][0])
+            REP.event("progress", phase=self.phase, bytes=n, expected=round(self.expected), rate=round(rate),
+                      eta_s=max(0.0, self.expected - n) / rate if rate > 0 else None, **self.info)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.over.set()
+        self.thread.join(5)
+
+
 class Progress:
     """Analysis progress over all videos to analyse: keyframes done, rate, ETA."""
 
@@ -1212,13 +1249,15 @@ def leftovers(folder: Path) -> list[tuple[Path, int]]:
     return out
 
 
+def expected_bytes(plans: list[SetPlan]) -> float:
+    return sum(sum(e - s for s, e in pl.segments) / max(1.0, probe_video(pl.video)[2]) * pl.video.stat().st_size
+               for pl in plans)
+
+
 def check_space(plans: list[SetPlan], folder: Path) -> None:
     """Stop before cutting when the disk cannot hold the clips and the joined
     (or burnt-in) video at the same time."""
-    need = 0.0
-    for pl in plans:
-        part = sum(e - s for s, e in pl.segments) / max(1.0, probe_video(pl.video)[2])
-        need += 2.05 * part * pl.video.stat().st_size
+    need = 2.05 * expected_bytes(plans)
     free = shutil.disk_usage(folder).free
     REP.event("space", need_gb=round(need / 1e9, 1), free_gb=round(free / 1e9, 1))
     old = [(d, n) for d, n in leftovers(folder) if n]
@@ -1246,25 +1285,24 @@ def cut(plans: list[SetPlan], output: Path, keep_clips: bool, overlay=None, titl
     pos = 0.0
     try:
         n_clips = sum(len(pl.segments) for pl in plans)
-        t_start = time.time()
-        for n, plan in enumerate(plans, 1):
-            set_start = pos
-            for s, e in plan.segments:
+        size = expected_bytes(plans)
+        todo = [(n, plan, s, e) for n, plan in enumerate(plans, 1) for s, e in plan.segments]
+        with Watch("cut", size, lambda: tmp.glob("*_????.mp4")) as watch:
+            for i, (n, plan, s, e) in enumerate(todo):
+                if i == 0 or todo[i - 1][0] != n:
+                    set_start = pos
                 clip = tmp / f"{plan.video.stem}_{len(clips):04d}.mp4"
                 run_ffmpeg(["ffmpeg", "-v", "error", "-y", "-ss", f"{s:.3f}", "-to", f"{e:.3f}",
                             "-i", str(plan.video), "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
                             "-avoid_negative_ts", "make_zero", "-write_tmcd", "0", str(clip)])
-                done = len(clips) + 1
-                dt = time.time() - t_start
-                REP.event("progress", phase="cut", done=done, total=n_clips, set=n, video=plan.video.name,
-                          eta_s=dt / done * (n_clips - done))
-                print(f"\rcutting clip {done}/{n_clips}", end="", file=sys.stderr)
                 clips.append(clip)
+                watch.info = {"done": len(clips), "total": n_clips}
+                print(f"\rcutting clip {len(clips)}/{n_clips}", end="", file=sys.stderr)
                 d = media_duration(clip)
                 clip_map.append(Clip(plan.video, s, e, pos, pos + d))
                 pos += d
-            if plan.segments:
-                chapters.append((f"Satz {n}", set_start, pos))
+                if i + 1 == len(todo) or todo[i + 1][0] != n:
+                    chapters.append((f"Satz {n}", set_start, pos))
         print(file=sys.stderr)
         if not clips:
             sys.exit("no rally segments found, nothing to cut")
@@ -1275,10 +1313,12 @@ def cut(plans: list[SetPlan], output: Path, keep_clips: bool, overlay=None, titl
         joined = tmp / "joined.mp4" if overlay else output.resolve()
         REP.event("chapters", chapters=[{"title": t, "start": round(a, 3), "end": round(b, 3)}
                                         for t, a, b in chapters])
-        run_ffmpeg(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
-                    "-f", "ffmetadata", "-i", meta.name, "-map", "0:v", "-map", "0:a?", "-map_chapters", "1",
-                    *(["-metadata", f"title={title}"] if title else []),
-                    "-c", "copy", "-movflags", "+faststart", str(joined)], cwd=tmp)
+        # faststart writes the whole file once more: not needed for a temporary one
+        with Watch("join", sum(c.stat().st_size for c in clips), lambda: [joined]):
+            run_ffmpeg(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
+                        "-f", "ffmetadata", "-i", meta.name, "-map", "0:v", "-map", "0:a?", "-map_chapters", "1",
+                        *(["-metadata", f"title={title}"] if title else []),
+                        "-c", "copy", *([] if overlay else ["-movflags", "+faststart"]), str(joined)], cwd=tmp)
         if overlay:
             if not keep_clips:                   # already in joined.mp4: make room for the result
                 for c in clips:
@@ -1402,6 +1442,7 @@ def encode_with_progress(cmd: list[str], total: float, cwd: Path) -> None:
     t_err.start()
     t_start = time.time()
     cur: dict = {}
+    seen = [(t_start, 0.0)]
     for line in proc.stdout:
         k, _, val = line.strip().partition("=")
         cur[k] = val
@@ -1413,11 +1454,14 @@ def encode_with_progress(cmd: list[str], total: float, cwd: Path) -> None:
             t = 0.0
         speed = cur.get("speed", "").rstrip("x").strip()
         speed_f = float(speed) if speed not in ("", "N/A") else 0.0
-        dt = time.time() - t_start
-        eta = (total - t) / (t / dt) if t > 0 and dt > 0 else None
+        now = time.time()
+        seen = [x for x in seen if now - x[0] < 20] + [(now, t)]          # speed of the last 20 s
+        rate = (t - seen[0][1]) / max(0.1, now - seen[0][0])
+        eta = max(0.0, total - t) / rate if rate > 0 else None
         fps = cur.get("fps", "0")
         REP.event("progress", phase="encode", t=round(t, 2), duration=round(total, 2),
-                  fps=float(fps) if fps.replace(".", "", 1).isdigit() else 0.0, realtime=speed_f, eta_s=eta)
+                  fps=float(fps) if fps.replace(".", "", 1).isdigit() else 0.0, realtime=speed_f, eta_s=eta,
+                  finishing=val == "end")
         print(f"\rencoding {t:7.1f}/{total:.1f}s  {fps} fps  {speed_f:.2f}x  ETA {fmt_eta(eta)}   ",
               end="", file=sys.stderr)
     rc = proc.wait()

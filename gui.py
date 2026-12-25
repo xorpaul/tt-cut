@@ -470,8 +470,9 @@ class ProgressModel:
 
     def bounds(self, phase: str) -> tuple[float, float]:
         a = 0.0 if not self.analysis else (1.0 if self.dry_run else 0.6 if self.scoreboard else 0.9)
-        c = a + (0.05 if self.scoreboard else 1.0 - a)
-        return {"analyze": (0.0, a), "cut": (a, c), "encode": (c, 1.0)}[phase]
+        rest = 1.0 - a
+        c, j = (a + 0.2 * rest, a + 0.35 * rest) if self.scoreboard else (a + 0.5 * rest, 1.0)
+        return {"analyze": (0.0, a), "cut": (a, c), "join": (c, j), "encode": (j, 1.0)}[phase]
 
     def handle(self, ev: dict) -> None:
         kind = ev.get("event")
@@ -502,17 +503,21 @@ class ProgressModel:
                     for k in range(n - len(ev.get("sets_in_video", [1])) + 1, n):
                         if k in self.sets:
                             self.sets[k]["status"] = "erkannt"
-            elif ph == "cut":
-                frac = ev["done"] / max(1, ev["total"])
+            elif ph in ("cut", "join"):
+                frac = ev["bytes"] / ev["expected"]
                 total = frac
-                self.step_text = f"Schneiden: Clip {ev['done']}/{ev['total']}"
-                self.metrics = f"Restzeit Schnitt {fmt_eta(ev.get('eta_s'))}"
+                self.step_text = (f"Schneiden: Clip {ev['done']}/{ev['total']}" if ev.get("total") else "Schneiden") \
+                    if ph == "cut" else "Clips zusammenfügen" if frac < 0.995 else "Datei wird abgeschlossen …"
+                self.metrics = (f"{ev['bytes'] / 1e9:.1f} von {ev['expected'] / 1e9:.1f} GB   {ev['rate'] / 1e6:.0f} MB/s   "
+                                f"Restzeit für diesen Schritt {fmt_eta(ev.get('eta_s'))}")
             else:
                 frac = ev["t"] / ev["duration"] if ev.get("duration") else 0.0
                 total = frac
                 self.step_text = f"Scoreboard einbrennen: {ev['t']:.0f}/{ev['duration']:.0f} s"
                 self.metrics = (f"{ev['fps']:.0f} fps   {ev['realtime']:.2f}× Echtzeit   "
                                 f"Restzeit {fmt_eta(ev.get('eta_s'))}")
+                if ev.get("finishing"):
+                    self.step_text, self.metrics = "Datei wird abgeschlossen …", ""
             self.step = min(1.0, frac)
             self.overall = lo + (hi - lo) * min(1.0, total)
         elif kind == "set":
@@ -850,7 +855,7 @@ def main() -> None:
     match_box.bind("<<ComboboxSelected>>", apply_match)
 
     # scoreboard
-    fs = ttk.LabelFrame(left, text="Scoreboard einbrennen (kodiert neu)", padding=6)
+    fs = ttk.LabelFrame(left, text="Scoreboard ins Video einbrennen (kodiert neu)", padding=6)
     fs.pack(fill="x")
     ttk.Checkbutton(fs, text="aktiv", variable=v["scoreboard"]).grid(row=0, column=0, sticky="w")
     ttk.Label(fs, text="Erster Aufschlag:").grid(row=0, column=1, sticky="e")
@@ -872,7 +877,7 @@ def main() -> None:
     ttk.Label(fs, text="Best of:").grid(row=0, column=3, sticky="e")
     ttk.Combobox(fs, textvariable=v["best_of"], values=["3", "5", "7"], width=4,
                  state="readonly").grid(row=0, column=4, sticky="w", padx=4)
-    ttk.Label(fs, text="Position:").grid(row=0, column=5, sticky="e")
+    ttk.Label(fs, text="Einblenden:").grid(row=0, column=5, sticky="e")
     corner = ttk.Combobox(fs, values=list(CORNERS.values()), width=12, state="readonly")
     corner.grid(row=0, column=6, sticky="w", padx=4)
     corner.set(CORNERS.get(v["scoreboard_pos"].get(), CORNERS["tl"]))
@@ -881,9 +886,9 @@ def main() -> None:
         v["scoreboard_pos"].set(list(CORNERS)[corner.current()])
         corner.selection_clear()
     corner.bind("<<ComboboxSelected>>", pick_corner)
-    ttk.Checkbutton(fs, text="Anzeigetafel im Bild automatisch suchen (bei „Schnitt prüfen…“)", variable=v["find_board"]).grid(
+    ttk.Checkbutton(fs, text="Anzeigetafel der Halle automatisch suchen, egal wo sie im Bild steht (bei „Schnitt prüfen…“)", variable=v["find_board"]).grid(
         row=1, column=0, columnspan=7, sticky="w", pady=(4, 0))
-    ttk.Label(fs, text="Punktfolge: leer lassen, wenn die Anzeigetafel im Bild ist.\n"
+    ttk.Label(fs, text="Punktfolge: leer lassen, wenn die Anzeigetafel der Halle im Bild ist.\n"
                        "Sonst eine Zeile pro Satz: T = oben gewinnt den Ballwechsel, B = unten").grid(
         row=2, column=0, columnspan=7, sticky="w", pady=(6, 0))
     points = tk.Text(fs, height=5, font=("Consolas", 10))
@@ -1114,9 +1119,10 @@ def main() -> None:
                     if ch in (b"\n", b"\r"):
                         text = buf.decode("utf-8", errors="replace")
                         buf = b""
-                        if text.startswith(EVENT_PREFIX):
+                        at = text.find(EVENT_PREFIX)     # may follow a progress text without a line end
+                        if at >= 0:
                             try:
-                                q.put(("event", json.loads(text[len(EVENT_PREFIX):])))
+                                q.put(("event", json.loads(text[at + len(EVENT_PREFIX):])))
                             except ValueError:
                                 q.put(("line", text))
                         elif text.strip():
@@ -1241,7 +1247,7 @@ def main() -> None:
                     m = state["model"]
                     if m:
                         m.handle(data)
-                        if data.get("event") != "progress" or time_ok():
+                        if data.get("event") != "progress" or data.get("finishing") or time_ok():
                             show_progress()
                     if data.get("event") == "tempdir":
                         state["tempdir"] = data["path"]
