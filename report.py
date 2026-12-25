@@ -48,8 +48,8 @@ class Report:
     matches: list[MatchResult] = field(default_factory=list)
 
     def for_player(self, name: str) -> list[MatchResult]:
-        n = name.casefold()
-        return [m for m in self.matches if any(n in p.casefold() for p in m.home + m.away)]
+        words = name.casefold().replace(",", " ").split()       # any order: "Paul, Andreas"
+        return [m for m in self.matches if any(all(w in p.casefold() for w in words) for p in m.home + m.away)]
 
 
 class _TableParser(HTMLParser):

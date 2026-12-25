@@ -92,6 +92,100 @@ class Proxies:
             self.proc.wait()
 
 
+def board_path(video: Path) -> Path:
+    return video.with_suffix(".ttcut.board.json")
+
+
+class Boards:
+    """Reads the scoreboard standing in the hall (board.py) in the background.
+    The corners marked in one video are used for the others too, until they
+    are marked there as well."""
+
+    def __init__(self, items: list[dict], proxies: Proxies):
+        self.items, self.proxies = items, proxies
+        self.queue: list[int] = []
+        self.wake = threading.Condition()
+        for it in items:
+            it["board"] = None
+            try:
+                it["board"] = json.loads(board_path(it["path"]).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def mark(self, i: int, quad: list[list[float]]) -> None:
+        with self.wake:
+            for k, it in enumerate(self.items):
+                if k == i or not (it["board"] or {}).get("own"):
+                    it["board"] = {"quad": quad, "own": k == i, "status": "wartet"}
+                    if k in self.queue:
+                        self.queue.remove(k)
+                    self.queue.append(k)
+            self.queue.sort(key=lambda k: k != i)
+            self.wake.notify()
+
+    def set_left(self, i: int, left: str) -> None:
+        """Who has the left number, needed when the set result is not known."""
+        if left not in ("top", "bottom"):
+            raise ValueError("left")
+        with self.wake:
+            b = self.items[i]["board"]
+            if not b or b.get("status") or "points" not in b:
+                raise ValueError("Tafel ist noch nicht gelesen")
+            b["left"] = left
+            board_path(self.items[i]["path"]).write_text(json.dumps(b), encoding="utf-8")
+
+    def forget(self, i: int) -> None:
+        with self.wake:
+            self.items[i]["board"] = None
+            if i in self.queue:
+                self.queue.remove(i)
+            board_path(self.items[i]["path"]).unlink(missing_ok=True)
+
+    def work(self) -> None:
+        while True:
+            with self.wake:
+                for k in [k for k in self.queue if self.proxies.errors[k]]:
+                    self.queue.remove(k)
+                    self.items[k]["board"]["status"] = "nicht gelesen: die kleine Kopie fehlt"
+                ready = [k for k in self.queue if self.proxies.progress[k] >= 1]
+                if not ready:
+                    self.wake.wait(1 if self.queue else None)
+                    continue
+                i = ready[0]
+                self.queue.remove(i)
+                it = self.items[i]
+                job = it["board"]
+                job["status"] = "wird gelesen"
+            try:
+                from board import read_board
+                res = read_board(proxy_path(it["path"]), job["quad"], it["size"], it["results"])
+                new = {"quad": job["quad"], "own": job["own"], "status": "", **res}
+            except Exception as e:  # noqa: BLE001 - the review works without the board
+                print(f"{it['name']}: scoreboard not read: {e}", file=sys.stderr)
+                new = {"quad": job["quad"], "own": job["own"], "status": f"nicht gelesen: {e}"}
+            with self.wake:
+                if it["board"] is job:                   # not marked again in the meantime
+                    it["board"] = new
+                    if not new["status"]:
+                        try:
+                            board_path(it["path"]).write_text(json.dumps(new), encoding="utf-8")
+                        except OSError as e:
+                            print(f"{it['name']}: scoreboard not saved: {e}", file=sys.stderr)
+
+
+def clean_quad(raw) -> list[list[float]]:
+    q = [[float(x), float(y)] for x, y in raw]
+    if len(q) != 4 or not all(0 <= c <= 1 for p in q for c in p):
+        raise ValueError("vier Ecken im Bild erwartet")
+    (ax, ay), (bx, by), (cx, cy), (dx, dy) = q
+    turns = [(bx - ax) * (cy - by) - (by - ay) * (cx - bx), (cx - bx) * (dy - cy) - (cy - by) * (dx - cx),
+             (dx - cx) * (ay - dy) - (dy - cy) * (ax - dx), (ax - dx) * (by - ay) - (ay - dy) * (bx - ax)]
+    if min(turns) <= 1e-6:
+        raise ValueError("Ecken bitte der Reihe nach: links oben, rechts oben, rechts unten, links unten")
+    return q
+
+
 def clean_rallies(raw, duration: float) -> list[tuple[float, float, bool]]:
     """Sorted, inside the video, not overlapping; raises ValueError on nonsense."""
     out: list[tuple[float, float, bool]] = []
@@ -109,6 +203,7 @@ def serve(items: list[dict], save, hwaccel: list[str], open_browser: bool = True
     save(index, rallies, done) stores the corrections of one video."""
     token = secrets.token_urlsafe(16)
     proxies = Proxies(items, hwaccel)
+    boards = Boards(items, proxies)
     result = {"action": "close"}
     lock = threading.Lock()
 
@@ -150,7 +245,8 @@ def serve(items: list[dict], save, hwaccel: list[str], open_browser: bool = True
                 want = parse_qs(url.query).get("want", ["0"])[0]
                 if want.isdigit() and int(want) < len(items):
                     proxies.wanted = int(want)
-                self.json({"progress": proxies.progress, "errors": proxies.errors})
+                self.json({"progress": proxies.progress, "errors": proxies.errors,
+                           "boards": [it["board"] for it in items]})
             elif m := re.fullmatch(r"/video/(\d+)", url.path):
                 i = int(m.group(1))
                 if i < len(items) and proxy_path(items[i]["path"]).exists():
@@ -207,6 +303,17 @@ def serve(items: list[dict], save, hwaccel: list[str], open_browser: bool = True
                         save(i, rallies, bool(data["done"]))
                         items[i].update(rallies=rallies, done=bool(data["done"]))
                     self.json({"ok": True})
+                elif url.path == "/board":
+                    i = int(data["video"])
+                    if not 0 <= i < len(items):
+                        raise ValueError("no such video")
+                    if "left" in data:
+                        boards.set_left(i, data["left"])
+                    elif data["quad"] is None:
+                        boards.forget(i)
+                    else:
+                        boards.mark(i, clean_quad(data["quad"]))
+                    self.json({"ok": True})
                 elif url.path == "/finish":
                     result["action"] = "cut" if data.get("cut") else "close"
                     self.json({"ok": True})
@@ -252,6 +359,7 @@ header,.bar{display:flex;gap:8px;align-items:center;padding:8px 12px;flex-wrap:w
 main{flex:1;min-height:0;display:flex;gap:12px;padding:0 12px}
 #stage{flex:1;min-width:0;position:relative;background:#000;display:flex;align-items:center;justify-content:center}
 video{width:100%;height:100%;object-fit:contain}
+#mark{position:absolute;inset:0;width:100%;height:100%;display:none;background:none;cursor:crosshair;border-radius:0}
 #wait{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#000c;text-align:center;padding:20px}
 aside{width:270px;overflow:auto;background:var(--panel);padding:10px 12px;border-radius:5px}
 aside h2{font-size:13px;margin:10px 0 4px;color:var(--mut);font-weight:600} aside h2:first-child{margin-top:0}
@@ -264,7 +372,7 @@ canvas{display:block;width:100%;background:var(--panel);border-radius:4px;touch-
 </style></head><body>
 <header><div id="tabs"></div>
 <button id="close">Schließen ohne Schneiden</button><button id="cut" class="main">Fertig, Video schneiden</button></header>
-<main><div id="stage"><video id="v" preload="auto"></video><div id="wait"></div></div>
+<main><div id="stage"><video id="v" preload="auto"></video><canvas id="mark"></canvas><div id="wait"></div></div>
 <aside><h2>Tasten</h2><div class="keys">
 <div><span>Abspielen / Pause</span><span><kbd>Leer</kbd></span></div>
 <div><span>1 s zurück / vor</span><span><kbd>←</kbd><kbd>→</kbd></span></div>
@@ -279,6 +387,7 @@ canvas{display:block;width:100%;background:var(--panel);border-radius:4px;touch-
 <div><span>Rückgängig</span><span><kbd>Strg</kbd>+<kbd>Z</kbd></span></div>
 <div><span>Pausen überspringen</span><span><kbd>V</kbd></span></div>
 <div><span>Tempo 1× / 1,5× / 2×</span><span><kbd>S</kbd></span></div></div>
+<h2>Anzeigetafel</h2><div id="board"></div><div id="who"></div><button id="bmark">Tafel markieren…</button> <button id="bdel">Entfernen</button>
 <h2>Stellen zum Anschauen</h2><div id="spots"></div></aside></main>
 <div id="lines"><canvas id="all"></canvas><canvas id="zoom"></canvas></div>
 <div class="bar"><span id="time"></span><button id="play">Abspielen</button><button id="skip">Pausen überspringen: aus</button>
@@ -307,22 +416,68 @@ function flush(){clearTimeout(timer);const todo=[...pending.keys()];pending.clea
     if(ok&&todo.length&&!pending.size)say("gespeichert");return ok&&!pending.size});return chain}
 const num=w=>w.rallies.filter(r=>!r[2]).length;
 function info(){const c=num(W()),p=W().points,l=R().length-c;$("count").textContent=c+" Ballwechsel"+(p==null?"":" / "+p+" Punkte")+(l?" + "+l+(l>1?" Netzangaben":" Netzangabe"):"");
-  $("count").className=p!=null&&c!==p?"off":"";$("done").checked=W().done;tabs()}
+  $("count").className=p!=null&&c!==p?"off":"";$("done").checked=W().done;tabs();spots()}
 function tabs(){$("tabs").replaceChildren(...vids.map((w,i)=>{const b=document.createElement("button");
   b.textContent=(w.done?"✓ ":"")+w.name+(w.points!=null&&w.points!==num(w)?"  ("+num(w)+"/"+w.points+")":"");
   b.className=i===n?"on":"";b.onclick=()=>open_(i);return b}))}
-function open_(i){n=i;sel=-1;v.pause();v.removeAttribute("src");v.load();v.dataset.i="";
-  $("spots").replaceChildren(...W().doubtful.map(d=>{const b=document.createElement("button");
-    b.textContent=fmt(d.t)+"  "+d.why;b.onclick=()=>{seek(d.t-1.5);v.play()};return b}));
-  if(!W().doubtful.length)$("spots").textContent="keine";
+// Scoreboard in the hall: match its points with the rallies, one by one in order
+function align(){const b=W().board,P=b&&b.points;if(!P)return null;const r=R().filter(x=>!x[2]),a=r.length,m=P.length;
+  const c=Array.from({length:a+1},(_,i)=>Array.from({length:m+1},(_,j)=>i+j)),w=c.map(x=>x.map(()=>0));
+  for(let i=0;i<=a;i++)for(let j=0;j<=m;j++){if(!i&&!j)continue;let best=1e9,how=0;
+    if(i&&c[i-1][j]+10<best){best=c[i-1][j]+10;how=1} if(j&&c[i][j-1]+10<best){best=c[i][j-1]+10;how=2}
+    if(i&&j){const x=r[i-1],p=P[j-1],nx=r[i];
+      if(p[1]>=x[0]+1&&p[0]<=(nx?nx[0]+3:1e9)){const far=Math.max(0,p[0]-x[1],x[1]-p[1]),k=c[i-1][j-1]+Math.min(9,far*.5);if(k<=best){best=k;how=3}}}
+    c[i][j]=best;w[i][j]=how}
+  const extra=[],missing=[];for(let i=a,j=m;i||j;){const k=w[i][j];if(k===1)extra.push(r[--i]);else if(k===2)missing.push(P[--j]);else{i--;j--}}
+  return{extra,missing}}
+function spots(){const al=align(),b=W().board,sure=al&&!al.missing.length&&b.visible>=.3,
+  L=W().doubtful.filter(d=>!(sure&&d.why.startsWith("vielleicht fehlt")));   // every point has its rally
+  if(al){al.extra.forEach(r=>L.push({t:r[0],why:"Tafel: kein Punkt (Netzangabe?)",board:1}));
+    al.missing.forEach(p=>L.push({t:p[0],why:"Tafel: "+p[2]+":"+p[3]+" ohne Ballwechsel",board:1}))}
+  L.sort((x,y)=>x.t-y.t);W().spots=L;
+  $("spots").replaceChildren(...L.map(d=>{const e=document.createElement("button");
+    e.textContent=fmt(d.t)+"  "+d.why;e.onclick=()=>{seek(d.t-1.5);v.play().catch(()=>{})};return e}));
+  if(!L.length)$("spots").textContent="keine";
+  $("bdel").style.display=b?"":"none";$("bmark").textContent=b?"Neu markieren…":"Tafel markieren…";
+  $("board").textContent=!b?"Steht im Bild eine Tafel, kann ttcut den Spielstand mitlesen.":b.status?"Tafel: "+b.status+(b.status.startsWith("nicht")?"":" …"):
+    b.points.length+" Punkte bis "+b.final[0]+":"+b.final[1]+" gelesen. "+(b.visible<.15?"Kaum lesbar, bitte neu markieren.":al.extra.length+al.missing.length?"Abweichungen stehen unten.":"Passt zu allen Ballwechseln.");whoLeft()}
+const busy=w=>w.board&&w.board.status&&!w.board.status.startsWith("nicht");
+function whoLeft(){const b=W().board,box=$("who");box.replaceChildren();if(!b||!b.points)return;const[x,y]=b.final,s=new Set();
+  W().results.forEach(r=>{if(r[0]===x&&r[1]===y)s.add("top");if(r[0]===y&&r[1]===x)s.add("bottom")});
+  const auto=!b.left&&s.size===1?[...s][0]:null,now=b.left||auto;
+  if(auto){box.textContent="Links steht: "+W().names[auto==="top"?0:1];return}
+  box.append("Wer steht links auf der Tafel?");["top","bottom"].forEach((k,i)=>{const e=document.createElement("button");e.textContent=(now===k?"✓ ":"")+W().names[i];
+    e.style.cssText="display:block;width:100%;text-align:left;margin:3px 0";e.onclick=()=>send(n,{left:k});box.append(e)})}
+// Marking: click the board, then its four corners in the enlarged picture
+let mk=null;const MZ=.11;
+function markStart(){if(!(ready[n]>=1)||!v.videoWidth)return say("Das Video ist noch nicht geladen.");v.pause();mk={c:null,p:[]};$("mark").style.display="block";
+  say("Auf die Tafel klicken (Esc bricht ab). Verdeckt? Erst zu einer Stelle springen, an der sie frei ist.")}
+function markStop(t){mk=null;$("mark").style.display="none";say(t||"")}
+function markView(){const c=$("mark"),w=c.clientWidth,h=c.clientHeight,vw=v.videoWidth,vh=v.videoHeight;
+  if(!mk.c){const f=Math.min(w/vw,h/vh);return{f,x:(w-vw*f)/2,y:(h-vh*f)/2,sx:0,sy:0}}
+  const f=Math.min(w/(vw*MZ),h/(vh*MZ));return{f,x:0,y:0,sx:mk.c[0]*vw-w/f/2,sy:mk.c[1]*vh-h/f/2}}
+function markDraw(){const[g,w,h]=fit($("mark"));if(!mk.c)return;const o=markView();g.fillStyle="#000";g.fillRect(0,0,w,h);
+  g.drawImage(v,-o.sx*o.f,-o.sy*o.f,v.videoWidth*o.f,v.videoHeight*o.f);
+  g.strokeStyle=g.fillStyle=col.sel;g.lineWidth=2;g.beginPath();mk.p.forEach((p,i)=>{const x=(p[0]*v.videoWidth-o.sx)*o.f,y=(p[1]*v.videoHeight-o.sy)*o.f;i?g.lineTo(x,y):g.moveTo(x,y);g.fillRect(x-3,y-3,6,6)});g.stroke();
+  g.fillStyle="#000b";g.fillRect(0,0,w,34);g.fillStyle=col.head;g.font='15px "Segoe UI",sans-serif';
+  g.fillText("Ecke "+(mk.p.length+1)+" von 4: "+["linke Zahl, oben links","rechte Zahl, oben rechts","rechte Zahl, unten rechts","linke Zahl, unten links"][mk.p.length]+"   (Esc bricht ab)",12,23)}
+$("mark").onclick=async e=>{if(!mk)return;const o=markView(),p=[((e.offsetX-o.x)/o.f+o.sx)/v.videoWidth,((e.offsetY-o.y)/o.f+o.sy)/v.videoHeight];
+  if(p.some(x=>x<0||x>1))return;if(!mk.c){mk.c=p;return say("Jetzt die vier Ecken der Zahlenreihe anklicken.")}
+  mk.p.push(p);if(mk.p.length<4)return;const q=mk.p,i=n;markStop();await setBoard(i,q)};
+const setBoard=(i,quad)=>send(i,{quad});
+async function send(i,what){try{const a=await fetch(api("/board"),{method:"POST",body:JSON.stringify({video:i,...what})});
+  if(!a.ok)throw new Error((await a.json()).error);await progress()}catch(e){say("Tafel: "+e.message,true)}}
+$("bmark").onclick=markStart;$("bdel").onclick=()=>setBoard(n,null);
+function open_(i){if(mk)markStop();n=i;sel=-1;v.pause();v.removeAttribute("src");v.load();v.dataset.i="";
   info();progress()}
 async function progress(){if(closed)return;try{const a=await(await fetch(api("/progress","&want="+n))).json();ready=a.progress;
+  let news=false;a.boards.forEach((b,i)=>{if(JSON.stringify(b)!==JSON.stringify(vids[i].board)){vids[i].board=b;news=news||i===n}});if(news)spots();
   const w=$("wait");
   if(ready[n]>=1){w.style.display="none";if(v.dataset.i!==String(n)){v.dataset.i=n;v.src=api("/video/"+n)}}
   else{w.style.display="flex";w.textContent=a.errors[n]?"Kleine Kopie fehlgeschlagen: "+a.errors[n]:
     "Kleine Kopie zum Ansehen wird erstellt: "+Math.round(ready[n]*100)+" % (nur beim ersten Mal)"}
   }catch(e){say("Keine Verbindung zu ttcut. Läuft das Programm noch?",true)}}
-setInterval(()=>{if(n>=0&&!(ready[n]>=1))progress()},1000);
+setInterval(()=>{if(n>=0&&(!(ready[n]>=1)||vids.some(busy)))progress()},1000);
 function seek(t){v.currentTime=clamp(t,0,W().duration-0.05)}
 function toggle(){v.paused?v.play().catch(()=>{}):v.pause()}
 function jump(dir){const e=R().flatMap(r=>[r[0],r[1]]),t=v.currentTime+1.5;
@@ -343,7 +498,7 @@ function del(){const i=sel>=0?sel:at(v.currentTime);if(i<0)return;remember();R()
 function undo(){const u=W().undo.pop();if(u){W().rallies=JSON.parse(u);sel=-1;changed()}}
 function setSkip(){skip=!skip;$("skip").textContent="Pausen überspringen: "+(skip?"an":"aus")}
 function rate(){const s=[1,1.5,2];v.defaultPlaybackRate=v.playbackRate=s[(s.indexOf(v.playbackRate)+1)%3];$("rate").textContent=String(v.playbackRate).replace(".",",")+"×"}
-document.addEventListener("keydown",e=>{if(n<0||closed)return;const k=e.key.toLowerCase();
+document.addEventListener("keydown",e=>{if(n<0||closed)return;const k=e.key.toLowerCase();if(mk){if(k==="escape")markStop();return}
   if((e.ctrlKey||e.metaKey)&&k==="z"){e.preventDefault();return undo()} if(e.ctrlKey||e.metaKey||e.altKey)return;
   const f={" ":toggle,arrowleft:()=>seek(v.currentTime-(e.shiftKey?.1:1)),arrowright:()=>seek(v.currentTime+(e.shiftKey?.1:1)),
     n:()=>jump(1),p:()=>jump(-1),a:setStart,e:setEnd,i:insert,t:split,l:letServe,delete:del,backspace:del,v:setSkip,s:rate}[k];
@@ -353,7 +508,8 @@ v.onplay=()=>$("play").textContent="Pause";v.onpause=()=>$("play").textContent="
 $("done").onchange=()=>{W().done=$("done").checked;queueSave();tabs()};
 $("reset").onclick=()=>{if(confirm("Alle Korrekturen in diesem Video verwerfen? (Mit Strg+Z rückgängig)")){remember();W().rallies=W().detected.map(r=>[...r]);sel=-1;changed()}};
 async function finish(cut){if(cut){const open=vids.filter(w=>!w.done).length;
-    if(open&&!confirm(open+" Video(s) sind nicht als geprüft markiert. Trotzdem schneiden?"))return}
+    if(open&&!confirm(open+" Video(s) sind nicht als geprüft markiert. Trotzdem schneiden?"))return
+    if(vids.some(busy)){$("cut").disabled=true;while(vids.some(busy)){say("Die Tafel wird noch gelesen, danach geht es weiter …");await new Promise(r=>setTimeout(r,500))}$("cut").disabled=false}}
   if(!await flush())return;
   try{await fetch(api("/finish"),{method:"POST",body:JSON.stringify({cut})})}catch(e){}
   closed=true;v.pause();const p=document.createElement("p");p.style.margin="40px";
@@ -367,12 +523,12 @@ const col={ral:C("--ral"),sel:C("--sel"),head:C("--head"),mut:C("--mut"),line:C(
 function fit(c){const r=devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;if(c.width!==Math.round(w*r)||c.height!==Math.round(h*r)){c.width=Math.round(w*r);c.height=Math.round(h*r)}
   const g=c.getContext("2d");g.setTransform(r,0,0,r,0,0);g.clearRect(0,0,w,h);return[g,w,h]}
 let left=0;
-function draw(){requestAnimationFrame(draw);if(n<0||closed)return;const t=v.currentTime,d=W().duration;
+function draw(){requestAnimationFrame(draw);if(n<0||closed)return;if(mk)markDraw();const t=v.currentTime,d=W().duration;
   if(skip&&!v.paused&&!v.seeking&&!R().some(r=>!r[2]&&r[0]<=t&&t<=r[1])){const nx=R().find(r=>!r[2]&&r[0]>t);if(nx)v.currentTime=nx[0]+.01;else v.pause()}
   $("time").textContent=fmt(t)+" / "+fmt(d);
   let[g,w,h]=fit($("all"));
   R().forEach((r,i)=>{g.fillStyle=i===sel?col.sel:r[2]?col.let:col.ral;g.fillRect(r[0]/d*w,6,Math.max(2,(r[1]-r[0])/d*w),h-12)});
-  g.fillStyle=col.warn;W().doubtful.forEach(q=>g.fillRect(q.t/d*w-1,0,3,5));
+  g.fillStyle=col.warn;(W().spots||[]).forEach(q=>g.fillRect(q.t/d*w-1,0,3,5));
   if(!drag)left=clamp(t-SPAN/2,0,Math.max(0,d-SPAN));
   g.strokeStyle=col.mut;g.strokeRect(left/d*w,1,SPAN/d*w,h-2);g.fillStyle=col.head;g.fillRect(t/d*w-1,0,2,h);
   [g,w,h]=fit($("zoom"));const X=s=>(s-left)/SPAN*w;
@@ -381,6 +537,7 @@ function draw(){requestAnimationFrame(draw);if(n<0||closed)return;const t=v.curr
   R().forEach((r,i)=>{if(r[1]<left||r[0]>left+SPAN)return;const x=X(r[0]),b=X(r[1]);
     g.fillStyle=i===sel?col.sel:r[2]?col.let:col.ral;g.globalAlpha=.55;g.fillRect(x,14,b-x,h-34);g.globalAlpha=1;
     g.fillRect(x,14,4,h-34);g.fillRect(b-4,14,4,h-34);g.fillStyle=col.head;g.fillText(i+1+"  "+(r[1]-r[0]).toFixed(1)+" s"+(r[2]?"  Netzangabe":""),x+9,28)});
+  if(W().board&&W().board.points){g.fillStyle=col.sel;for(const p of W().board.points){const x=X((p[0]+p[1])/2);if(x>-40&&x<w)g.fillText("▾"+p[2]+":"+p[3],x-3,10)}}
   g.strokeStyle=col.mut;g.beginPath();let on=false;
   for(const[s,p]of W().scores)if(s>=left-1&&s<=left+SPAN+1){const y=h-22-p*(h-40);on?g.lineTo(X(s),y):g.moveTo(X(s),y);on=true}g.stroke();
   g.fillStyle=col.head;g.fillRect(X(t)-1,0,2,h)}

@@ -64,7 +64,7 @@ DEFAULTS = {
     "bottom": "",
     "set_scores": "",
     "scoreboard": False,
-    "first_server": "top",
+    "first_server": "",
     "best_of": "5",
     "points": "",
     "scoreboard_pos": "tl",
@@ -97,6 +97,14 @@ DEFAULTS = {
 def title_for(cfg: dict) -> str:
     parts = [cfg.get("event", "").strip(), cfg.get("game", "").strip()]
     return ": ".join(p for p in parts if p)
+
+
+def plays_in(pair: str, name: str) -> bool:
+    """Is this player in "A / B – C / D"? All words of the name must belong
+    to the same person, in any order ("Paul Andreas", "Paul, Andreas")."""
+    words = name.casefold().replace(",", " ").split()
+    return bool(words) and any(all(w in person.casefold() for w in words)
+                               for person in re.split(r"\s+[/–]\s+", pair))
 
 
 def device_label(raw: str) -> str:
@@ -279,7 +287,12 @@ def match_dict(cfg: dict) -> dict:
     }
 
 
-def validate(cfg: dict) -> list[str]:
+def board_missing(videos: list[str]) -> list[str]:
+    """Videos whose scoreboard in the hall has not been read yet."""
+    return [v for v in videos if not Path(v).with_suffix(".ttcut.board.json").is_file()]
+
+
+def validate(cfg: dict, before_review: bool = False) -> list[str]:
     errs = []
     if not cfg["videos"]:
         errs.append("Keine Videos ausgewählt.")
@@ -300,8 +313,12 @@ def validate(cfg: dict) -> list[str]:
             errs.append(f"Satzergebnis {s!r} ungültig, erwartet z. B. 11:9")
     if cfg["scoreboard"]:
         lines = points_lines(cfg["points"])
-        if not lines:
-            errs.append("Scoreboard: Punktfolge fehlt (eine Zeile pro Satz aus T und B).")
+        if cfg["first_server"] not in ("top", "bottom"):
+            errs.append("Scoreboard: Bitte auswählen, wer im ersten Satz den ersten Aufschlag hat.")
+        missing = board_missing(cfg["videos"])
+        if not lines and missing and not before_review:      # the board can be marked during the review
+            errs.append("Scoreboard: Spielstand fehlt für " + ", ".join(Path(m).name for m in missing)
+                        + ". In „Schnitt prüfen…“ die Tafel markieren oder die Punktfolge eintragen.")
         for i, line in enumerate(lines, 1):
             if set(line.replace(" ", "")) - {"T", "B"}:
                 errs.append(f"Scoreboard: Satz {i} enthält andere Zeichen als T und B.")
@@ -371,6 +388,9 @@ def review_commands(cfg: dict) -> list[list[str]]:
     scores = match_dict(cfg)["set_scores"]
     if scores:
         cmd += ["--expect", ",".join(scores)]
+    for side in ("top", "bottom"):
+        if cfg.get(side, "").strip():
+            cmd += [f"--{side}={cfg[side].strip()}"]
     return [[*first, "--no-debug-log"], cmd]
 
 
@@ -546,6 +566,17 @@ def load_settings() -> dict:
     return cfg
 
 
+def work_area(width: int, height: int) -> tuple[int, int, int, int]:
+    """x, y, width, height of the screen without the taskbar."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        r = wintypes.RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0):    # SPI_GETWORKAREA
+            return r.left, r.top, r.right - r.left, r.bottom - r.top
+    return 0, 0, width, height - 50
+
+
 def save_settings(cfg: dict) -> None:
     try:
         SETTINGS.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -569,7 +600,6 @@ def main() -> None:
     root = tk.Tk()
     version = app_version()
     root.title("ttcut – Tischtennis-Ballwechsel schneiden" + (f" ({version})" if version else ""))
-    root.geometry("1200x950")
 
     v = {k: (tk.BooleanVar(value=val) if isinstance(val, bool) else tk.StringVar(value=str(val)))
          for k, val in cfg.items() if k not in ("videos", "points")}
@@ -606,9 +636,38 @@ def main() -> None:
     # ---- layout: left settings, right log
     paned = ttk.PanedWindow(root, orient="horizontal")
     paned.pack(fill="both", expand=True)
-    left = ttk.Frame(paned, padding=6)
+    # The start buttons stay visible at the bottom; the settings above them scroll if the screen is too small.
+    side = ttk.Frame(paned)
+    fb = ttk.Frame(side, padding=(6, 8))
+    fb.pack(side="bottom", fill="x")
+    scroll = ttk.Scrollbar(side, orient="vertical")
+    form = tk.Canvas(side, highlightthickness=0, borderwidth=0, yscrollincrement=20, yscrollcommand=scroll.set)
+    scroll.configure(command=form.yview)
+    form.pack(side="left", fill="both", expand=True)
+    left = ttk.Frame(form, padding=6)
+    left_id = form.create_window(0, 0, window=left, anchor="nw")
+
+    def fit_form(_e=None):
+        need = left.winfo_reqheight()
+        form.configure(scrollregion=(0, 0, 1, need), width=left.winfo_reqwidth())
+        form.itemconfigure(left_id, width=form.winfo_width())
+        if need > form.winfo_height() + 1:
+            if not scroll.winfo_ismapped():
+                scroll.pack(side="right", fill="y", before=form)
+        elif scroll.winfo_ismapped():
+            scroll.pack_forget()
+            form.yview_moveto(0)
+
+    def wheel(e):
+        w = root.winfo_containing(e.x_root, e.y_root)
+        inside = w is not None and str(w).startswith(str(form))
+        if inside and w.winfo_class() not in ("Listbox", "Text", "TCombobox") and scroll.winfo_ismapped():
+            form.yview_scroll(-1 if e.delta > 0 else 1, "units")
+    left.bind("<Configure>", fit_form)
+    form.bind("<Configure>", fit_form)
+    root.bind_all("<MouseWheel>", wheel)
     right = ttk.Frame(paned, padding=6)
-    paned.add(left, weight=2)
+    paned.add(side, weight=2)
     paned.add(right, weight=3)
 
     # videos
@@ -760,6 +819,15 @@ def main() -> None:
         if swap.get():
             top, bottom = bottom, top
             scores = [(a, h) for h, a in scores]
+        old, new = (v["top"].get(), v["bottom"].get()), (top, bottom)
+        if new == old[::-1]:                     # only swapped: server and points move along
+            v["first_server"].set({"top": "bottom", "bottom": "top"}.get(v["first_server"].get(), ""))
+            flipped = points.get("1.0", "end").strip().upper().translate(str.maketrans("TB", "BT"))
+            points.delete("1.0", "end")
+            points.insert("1.0", flipped)
+        elif new != old:                         # another match: nothing of the last one is valid
+            v["first_server"].set("")
+            points.delete("1.0", "end")
         v["top"].set(top)
         v["bottom"].set(bottom)
         v["set_scores"].set(", ".join(f"{a}:{b}" for a, b in scores))
@@ -773,15 +841,29 @@ def main() -> None:
     fs.pack(fill="x")
     ttk.Checkbutton(fs, text="aktiv", variable=v["scoreboard"]).grid(row=0, column=0, sticky="w")
     ttk.Label(fs, text="Erster Aufschlag:").grid(row=0, column=1, sticky="e")
-    ttk.Combobox(fs, textvariable=v["first_server"], values=["top", "bottom"], width=8,
-                 state="readonly").grid(row=0, column=2, sticky="w", padx=4)
+    server_box = ttk.Combobox(fs, width=26, state="readonly")
+    server_box.grid(row=0, column=2, sticky="w", padx=4)
+
+    def show_server(*_):
+        server_box.configure(values=[v["top"].get().strip() or "Spieler oben", v["bottom"].get().strip() or "Spieler unten"])
+        side = v["first_server"].get()
+        server_box.set({"top": server_box["values"][0], "bottom": server_box["values"][1]}.get(side, "bitte wählen"))
+
+    def pick_server(_e=None):
+        v["first_server"].set(("top", "bottom")[server_box.current()])
+        server_box.selection_clear()
+    server_box.bind("<<ComboboxSelected>>", pick_server)
+    for name in ("top", "bottom", "first_server"):
+        v[name].trace_add("write", show_server)
+    show_server()
     ttk.Label(fs, text="Best of:").grid(row=0, column=3, sticky="e")
     ttk.Combobox(fs, textvariable=v["best_of"], values=["3", "5", "7"], width=4,
                  state="readonly").grid(row=0, column=4, sticky="w", padx=4)
     ttk.Label(fs, text="Position:").grid(row=0, column=5, sticky="e")
     ttk.Combobox(fs, textvariable=v["scoreboard_pos"], values=["tl", "tr", "bl", "br"], width=4,
                  state="readonly").grid(row=0, column=6, sticky="w", padx=4)
-    ttk.Label(fs, text="Punktfolge, eine Zeile pro Satz: T = oben gewinnt den Ballwechsel, B = unten").grid(
+    ttk.Label(fs, text="Punktfolge: leer lassen, wenn die Anzeigetafel im Bild ist (in „Schnitt prüfen…“ markieren).\n"
+                       "Sonst eine Zeile pro Satz: T = oben gewinnt den Ballwechsel, B = unten").grid(
         row=1, column=0, columnspan=7, sticky="w", pady=(6, 0))
     points = tk.Text(fs, height=5, font=("Consolas", 10))
     points.grid(row=2, column=0, columnspan=7, sticky="ew")
@@ -846,8 +928,6 @@ def main() -> None:
     fa.columnconfigure(4, weight=1)
 
     # actions
-    fb = ttk.Frame(left)
-    fb.pack(fill="x", pady=8)
     run_btn = ttk.Button(fb, text="Analysieren + Schneiden", command=lambda: start(False))
     run_btn.pack(side="left")
     check_btn = ttk.Button(fb, text="Nur prüfen", command=lambda: start(True))
@@ -1032,7 +1112,7 @@ def main() -> None:
 
     def review_cut():
         c = current()
-        errs = validate(c)
+        errs = validate(c, before_review=True)
         if errs:
             messagebox.showerror("Eingaben prüfen", "\n".join(errs))
             return
@@ -1285,19 +1365,31 @@ def main() -> None:
         top = ttk.Frame(win, padding=8)
         top.pack(fill="x")
         ttk.Label(top, text="Suche (Verein, Spieler, Datum):").pack(side="left")
-        needle = tk.StringVar(value=v["player_filter"].get())
+        needle = tk.StringVar(value="")
         entry = ttk.Entry(top, textvariable=needle, width=30)
         entry.pack(side="left", padx=6, fill="x", expand=True)
         info = ttk.Label(top, text="lade …")
         info.pack(side="left", padx=8)
         refresh = ttk.Button(top, text="Aktualisieren", command=lambda: load(True))
         refresh.pack(side="right")
+        line = ttk.Frame(win, padding=(8, 0, 8, 8))
+        line.pack(fill="x")
+        ttk.Label(line, text="Spieler hervorheben:").pack(side="left")
+        player = tk.StringVar(value=v["player_filter"].get())
+        ttk.Entry(line, textvariable=player, width=26).pack(side="left", padx=6)
+        only = tk.BooleanVar(value=False)
+        ttk.Checkbutton(line, text="nur diese Spiele zeigen", variable=only, command=lambda: render()).pack(side="left")
+        ttk.Button(line, text="Nächstes Spiel ▼", command=lambda: next_hit()).pack(side="left", padx=8)
+        found = ttk.Label(line, text="")
+        found.pack(side="left")
         cols = (("date", "Datum", 110), ("match", "Begegnung", 270), ("game", "Spiel", 60),
                 ("pair", "Spieler", 330), ("result", "Sätze", 50), ("sets", "Satzergebnisse", 170))
         tree = ttk.Treeview(win, columns=[c[0] for c in cols], show="headings", selectmode="browse")
         for key, label, w in cols:
             tree.heading(key, text=label)
             tree.column(key, width=w, stretch=key in ("match", "pair"))
+        dark = v["dark_mode"].get()
+        tree.tag_configure("mine", background="#5c4a12" if dark else "#ffe58a", foreground="#ffffff" if dark else "#000000")
         tree.pack(fill="both", expand=True, padx=8)
         bot = ttk.Frame(win, padding=8)
         bot.pack(fill="x")
@@ -1306,20 +1398,41 @@ def main() -> None:
         ttk.Button(bot, text="Übernehmen", command=lambda: pick()).pack(side="right")
         rows: dict[str, tuple[str, str]] = {}
         data: list[dict] = []
+        hits: list[str] = []
+
+        def next_hit():
+            """Select the next (older) game of the player, after the last one the newest."""
+            if hits:
+                sel = tree.selection()
+                i = hits.index(sel[0]) + 1 if sel and sel[0] in hits else 0
+                tree.selection_set(hits[i % len(hits)])
+                tree.see(hits[i % len(hits)])
+
+        def new_player(*_):
+            v["player_filter"].set(player.get().strip())       # the same name as in the main window, saved
+            render()
 
         def render(*_):
+            name = player.get()
             words = needle.get().casefold().split()
             tree.delete(*tree.get_children())
             rows.clear()
+            hits.clear()
             for m in reversed(data):         # newest first
                 team = f"{m['home']} – {m['away']}  {m['score']}"
                 for g in m.get("games") or [{"label": "", "pair": "(keine Einzelergebnisse im Spielbericht)", "result": "",
                                              "sets": ""}]:
                     hay = f"{m['date']} {team} {g['label']} {g['pair']}".casefold()
-                    if all(w in hay for w in words):
+                    mine = plays_in(g["pair"], name)
+                    if all(w in hay for w in words) and (mine or not (only.get() and name.strip())):
                         iid = tree.insert("", "end", values=(m["date"], team, g["label"], g["pair"],
-                                                             g["result"], g["sets"]))
+                                                             g["result"], g["sets"]), tags=("mine",) if mine else ())
                         rows[iid] = (m["url"], g["label"])
+                        if mine:
+                            hits.append(iid)
+            found.configure(text=f"{len(hits)} Spiele" if name.strip() else "")
+            if hits:
+                tree.see(hits[0])
 
         def load(force: bool):
             refresh.configure(state="disabled")
@@ -1361,6 +1474,7 @@ def main() -> None:
             load_report()
 
         needle.trace_add("write", render)
+        player.trace_add("write", new_player)
         tree.bind("<Double-Button-1>", pick)
         entry.focus_set()
         load(False)
@@ -1434,6 +1548,7 @@ def main() -> None:
             for w in (points, logbox):
                 w.configure(insertbackground=fg)
             root.configure(bg=bg)
+            form.configure(bg=bg)
             dark_btn.configure(text="☀ Hell")
             req_lbl.configure(foreground="#ff8080")
         else:
@@ -1441,6 +1556,7 @@ def main() -> None:
             for w, opts in light_tk.items():
                 w.configure(**opts)
             root.configure(bg=light_root_bg)
+            form.configure(bg=light_root_bg)
             dark_btn.configure(text="🌙 Dunkel" if _ICONS else "Dunkel")
             req_lbl.configure(foreground="#c00000")
         # drop-down lists of comboboxes (created when first opened; already opened ones keep their colours)
@@ -1466,6 +1582,13 @@ def main() -> None:
     apply_theme()
     show_type()
     check_packages()
+
+    # as high as the settings need, but never larger than the screen without the taskbar
+    root.update_idletasks()
+    x, y, w, h = work_area(root.winfo_screenwidth(), root.winfo_screenheight())
+    need = root.winfo_reqheight() - form.winfo_reqheight() + left.winfo_reqheight()
+    width, height = min(max(1200, root.winfo_reqwidth()), w - 16), min(max(700, need), h - 40)   # 40: title bar
+    root.geometry(f"{width}x{height}+{x + (w - width) // 2 - 8}+{y + max(0, (h - 40 - height) // 2)}")
     root.protocol("WM_DELETE_WINDOW", on_close)
     root.after(100, poll)
     if not SETTINGS.exists():

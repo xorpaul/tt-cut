@@ -944,7 +944,7 @@ def write_sample(folder: Path, video: Path, truth: list[tuple[float, float]], zo
 
 
 def review(videos: list[Path], p: Params, zones: dict, training: Path, expected: list[tuple[int, int]],
-           hwaccel: str, open_browser: bool = True, port: int = 0) -> str:
+           hwaccel: str, open_browser: bool = True, port: int = 0, names=("oben", "unten")) -> str:
     """Correct the detected rallies in the browser. Every change is stored in
     <video>.ttcut.review.json; videos marked as checked also get labels
     (<video>.truth.csv) and a training sample. Returns 'cut' or 'close'."""
@@ -957,13 +957,16 @@ def review(videos: list[Path], p: Params, zones: dict, training: Path, expected:
         th = det["threshold"] if det else 0.5
         for r in rows:
             r.setdefault("score", float(r["active"]))
-        dur = probe_video(v)[2]
+        w, h, dur = probe_video(v)
+        small = min(1920, w)                             # size of the copy made for the browser
         phases = rally_phases(rows, p)
         found = padded_phases(phases, p, dur)
         old, labels = read_review(v), v.with_suffix(".truth.csv")
         rallies = old["rallies"] if old else read_labels(labels) if labels.exists() else found
         items.append({"path": v, "name": v.name, "duration": dur, "detected": found, "rallies": rallies,
                       "done": bool(old and old["done"]), "points": pts, "threshold": th,
+                      "names": list(names), "size": (small, 2 * round(h * small / w / 2)),
+                      "results": [expected[videos.index(v)]] if len(expected) == len(videos) else expected,
                       "scores": [[round(r["t"], 2), round(r["score"], 3)] for r in rows],
                       "doubtful": doubtful(rows, phases, th) if det else []})
 
@@ -1266,6 +1269,49 @@ def scoreboard_events(plans: list[SetPlan], match, clips: list[Clip]) -> list[tu
     return out
 
 
+def board_left(board: dict, results) -> str | None:
+    """Which player has the left number on the scoreboard in the hall: chosen
+    on the review page, else the one whose set result it shows."""
+    if board.get("left") in ("top", "bottom"):
+        return board["left"]
+    a, b = board["final"]
+    sides = {side for r in results for side, f in (("top", (a, b)), ("bottom", (b, a))) if tuple(r) == f}
+    return sides.pop() if len(sides) == 1 else None
+
+
+def points_from_boards(plans: list[SetPlan], expected: list[tuple[int, int]]) -> tuple[list[str], list[str]]:
+    """The point sequence (T/B) of every set as read from the scoreboard in
+    the hall, and what is missing for it."""
+    from review import board_path
+    seqs, problems = [], []
+    for n, plan in enumerate(plans, 1):
+        name = f"Satz {n} ({plan.video.name})"
+        seqs.append("")
+        try:
+            board = json.loads(board_path(plan.video).read_text(encoding="utf-8"))
+            pts = board["points"]
+            left = board_left(board, [expected[n - 1]] if len(expected) == len(plans) else expected)
+        except FileNotFoundError:
+            problems.append(f"{name}: Spielstand fehlt. In „Schnitt prüfen…“ die Tafel markieren oder die Punktfolge eintragen")
+            continue
+        except (ValueError, KeyError, TypeError) as e:
+            problems.append(f"{name}: {board_path(plan.video).name} ist beschädigt ({e}), Tafel bitte neu markieren")
+            continue
+        if sum(p.video == plan.video for p in plans) > 1:
+            problems.append(f"{name}: mehrere Sätze in einem Video, die Tafel wird nur bei einem Satz pro Video gelesen")
+        elif left is None:
+            problems.append(f"{name}: In „Schnitt prüfen…“ auswählen, wer links auf der Tafel steht")
+        elif len(pts) != len(plan.rallies):
+            problems.append(f"{name}: {len(plan.rallies)} Ballwechsel, aber {len(pts)} Punkte auf der Tafel. "
+                            "Die Abweichungen stehen in „Schnitt prüfen…“ unter „Stellen zum Anschauen“")
+        else:
+            was = 0
+            for p in pts:
+                seqs[-1] += "T" if (p[2] > was) == (left == "top") else "B"
+                was = p[2]
+    return seqs, problems
+
+
 def encode_with_progress(cmd: list[str], total: float, cwd: Path) -> None:
     """Run an encoding ffmpeg with -progress pipe:1 and report percent, fps,
     speed and ETA."""
@@ -1306,13 +1352,15 @@ def encode_with_progress(cmd: list[str], total: float, cwd: Path) -> None:
 
 def burn_scoreboard(plans: list[SetPlan], match_file: Path, output: Path, encoder: str, hwaccel: str,
                     width_ratio: float, position: str, font: str | None, font_bold: str | None,
-                    title: str | None = None):
+                    title: str | None = None, sets: list[str] | None = None):
     """Returns the overlay callable for cut()."""
     from scoreboard import Renderer, load_match
 
     match = load_match(match_file)
     if title:
         match.title = title
+    if sets:
+        match.sets = sets
 
     def run(clips: list[Clip], joined: Path, tmp: Path) -> None:
         vw, vh, total = probe_video(joined)
@@ -1856,6 +1904,8 @@ def main() -> None:
                                      "videos without labels count with their number of points")
 
     rv = sub.add_parser("review", help="correct the detected rallies in the browser")
+    rv.add_argument("--top", default="Spieler oben", help="name of the player on top of the scoreboard")
+    rv.add_argument("--bottom", default="Spieler unten", help="name of the other player")
     rv.add_argument("videos", type=Path, nargs="+", help="analysed videos")
     rv.add_argument("--zones", type=Path, default=Path("zones.json"))
     rv.add_argument("--training", type=Path, default=Path(__file__).resolve().parent / "training",
@@ -1948,7 +1998,7 @@ def main() -> None:
         det = load_detector(args.detector)
         action = review(args.videos, params_from(args), det["zones"] if det else load_zones(args.zones), args.training,
                         parse_set_scores(args.expect) if args.expect else [], args.hwaccel, not args.no_browser,
-                        args.port)
+                        args.port, (args.top, args.bottom))
         REP.event("review", action=action)
         REP.close()
     elif args.cmd == "improve":
@@ -2051,12 +2101,22 @@ def cut_or_run(args, default_csv) -> None:
         plans += vplans
     if expected:
         check_expected([len(sp.rallies) for sp in plans], expected)
+    sets = None
+    if match and not match.sets:                 # no points given: from the scoreboard in the hall
+        sets, problems = points_from_boards(plans, expected)
+        for n, (plan, seq) in enumerate(zip(plans, sets), 1):
+            if seq:
+                print(f"Satz {n}: Spielstand von der Anzeigetafel, {seq.count('T')}:{seq.count('B')}", file=sys.stderr)
+        if problems and not getattr(args, "dry_run", False):
+            sys.exit("Scoreboard nicht möglich:\n  " + "\n  ".join(problems))
+        for pr in problems:
+            print(f"Scoreboard: {pr}", file=sys.stderr)
     if getattr(args, "dry_run", False):
         return
     overlay = None
     if args.scoreboard:
         overlay = burn_scoreboard(plans, args.scoreboard, args.output, args.encoder, args.hwaccel,
-                                  args.scoreboard_width, args.scoreboard_pos, args.font, args.font_bold, title)
+                                  args.scoreboard_width, args.scoreboard_pos, args.font, args.font_bold, title, sets)
     cut(plans, args.output, args.keep_clips, overlay, title)
     size = args.output.stat().st_size if args.output.exists() else None
     REP.event("written", output=str(args.output), bytes=size)
