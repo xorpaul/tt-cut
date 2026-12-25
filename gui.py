@@ -1206,6 +1206,20 @@ def main() -> None:
         else:
             os.killpg(proc.pid, signal.SIGTERM)
         log("abgebrochen")
+        tmp = state.pop("tempdir", None)
+        if tmp:                                  # a killed process cannot tidy up; many GB
+            def tidy():
+                try:
+                    proc.wait(10)
+                except subprocess.TimeoutExpired:
+                    pass
+                for _ in range(20):              # Windows: ffmpeg may hold the files a little longer
+                    shutil.rmtree(tmp, ignore_errors=True)
+                    if not Path(tmp).exists():
+                        return
+                    time.sleep(0.5)
+                q.put(("line", f"Zwischendateien konnten nicht gelöscht werden: {tmp}"))
+            threading.Thread(target=tidy).start()
 
     def open_folder():
         out = v["output"].get()
@@ -1229,6 +1243,10 @@ def main() -> None:
                         m.handle(data)
                         if data.get("event") != "progress" or time_ok():
                             show_progress()
+                    if data.get("event") == "tempdir":
+                        state["tempdir"] = data["path"]
+                    if data.get("event") in ("written", "end"):
+                        state.pop("tempdir", None)
                     if data.get("event") == "review":
                         state["review"] = data["action"]
                     if data.get("event") == "error":

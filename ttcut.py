@@ -1200,12 +1200,46 @@ def gpu_works(args: list[str], cwd: Path) -> bool:
     return not err
 
 
+def leftovers(folder: Path) -> list[tuple[Path, int]]:
+    """Temporary folders of runs that were killed, with their size."""
+    out = []
+    for d in folder.glob("ttcut-*"):
+        try:
+            if d.is_dir() and ((d / "list.txt").exists() or any(d.glob("*_0000.mp4"))):
+                out.append((d, sum(f.stat().st_size for f in d.iterdir() if f.is_file())))
+        except OSError:
+            continue
+    return out
+
+
+def check_space(plans: list[SetPlan], folder: Path) -> None:
+    """Stop before cutting when the disk cannot hold the clips and the joined
+    (or burnt-in) video at the same time."""
+    need = 0.0
+    for pl in plans:
+        part = sum(e - s for s, e in pl.segments) / max(1.0, probe_video(pl.video)[2])
+        need += 2.05 * part * pl.video.stat().st_size
+    free = shutil.disk_usage(folder).free
+    REP.event("space", need_gb=round(need / 1e9, 1), free_gb=round(free / 1e9, 1))
+    old = [(d, n) for d, n in leftovers(folder) if n]
+    hint = "".join(f"\n  {d}  ({n / 1e9:.1f} GB)" for d, n in old)
+    if hint:
+        hint = "\nÜbrig von abgebrochenen Läufen, kann gelöscht werden, wenn gerade kein anderer Schnitt läuft:" + hint
+    if free < need:
+        sys.exit(f"Zu wenig Platz in {folder}: gebraucht werden etwa {need / 1e9:.0f} GB, frei sind {free / 1e9:.0f} GB." + hint)
+    if hint:
+        print(hint.strip(), file=sys.stderr)
+
+
 def cut(plans: list[SetPlan], output: Path, keep_clips: bool, overlay=None, title: str | None = None) -> None:
     """Cut the segments of all sets (numbered across all videos, each one a
     chapter) and join them with stream copy. With overlay (a callable getting
     the clip list, the joined file and the temp dir) the joined video is
     re-encoded with the scoreboard burnt in."""
-    tmp = Path(tempfile.mkdtemp(prefix="ttcut-", dir=output.parent))
+    check_space(plans, output.resolve().parent)
+    tmp = Path(tempfile.mkdtemp(prefix="ttcut-", dir=output.resolve().parent))
+    if not keep_clips:
+        REP.event("tempdir", path=str(tmp))      # the GUI removes it when it kills this process
     clips: list[Path] = []
     clip_map: list[Clip] = []
     chapters = []
@@ -1246,7 +1280,15 @@ def cut(plans: list[SetPlan], output: Path, keep_clips: bool, overlay=None, titl
                     *(["-metadata", f"title={title}"] if title else []),
                     "-c", "copy", "-movflags", "+faststart", str(joined)], cwd=tmp)
         if overlay:
+            if not keep_clips:                   # already in joined.mp4: make room for the result
+                for c in clips:
+                    c.unlink(missing_ok=True)
             overlay(clip_map, joined, tmp)
+    except (subprocess.CalledProcessError, OSError) as e:
+        code = getattr(e, "returncode", None) or -(e.errno or 0)
+        if code in (-28, 228, 2 ** 32 - 28):     # ENOSPC as ffmpeg returns it on Linux and Windows
+            sys.exit(f"Die Festplatte ist voll ({output.resolve().parent}). Die Zwischendateien werden jetzt gelöscht.")
+        raise
     finally:
         if keep_clips:
             print(f"clips kept in {tmp}", file=sys.stderr)
