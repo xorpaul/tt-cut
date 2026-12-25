@@ -849,6 +849,81 @@ def media_duration(path: Path) -> float:
     return float(out.strip())
 
 
+AUDIO_MIX = {"mono": "0.5*c0+0.5*c1", "left": "c0", "right": "c1"}
+VOLUME = {"low": -24, "medium": -20, "high": -16}        # loudness in LUFS
+
+
+@dataclass
+class Sound:
+    """What to do with the sound; with the defaults it is copied."""
+    mix: str = "keep"            # keep, mono, left, right
+    denoise: bool = False
+    volume: str = "keep"         # keep or a key of VOLUME
+
+
+def loudness(pcm: bytes, af: str) -> float:
+    """Loudness (LUFS) of 48 kHz stereo float samples after a filter chain."""
+    err = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0",
+                          "-af", f"{af},ebur128=framelog=quiet", "-f", "null", "-"], input=pcm,
+                         capture_output=True).stderr.decode(errors="replace")
+    found = re.findall(r"I:\s+(-?[\d.]+|-?inf|nan) LUFS", err)
+    try:
+        return max(-70.0, float(found[-1]))
+    except (IndexError, ValueError):
+        raise RuntimeError(f"Lautstärke nicht messbar: {err[-300:]}") from None
+
+
+def audio_args(sound: Sound, clips: list[Path]) -> list[str]:
+    """Audio codec and filters for joining the clips. Noise and loudness are
+    measured in some of the clips first."""
+    if sound == Sound():
+        return ["-c:a", "copy"]
+    import numpy as np
+    channels = {audio_channels(c) for c in clips[:1] + clips[-1:]}
+    if not channels <= {1, 2}:
+        print("Ton: weder Mono noch Stereo, bleibt unverändert", file=sys.stderr)
+        return ["-c:a", "copy"]
+    some = b"".join(subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(c), "-map", "0:a:0", "-f", "f32le",
+                                    "-ar", "48000", "-ac", "2", "-"], capture_output=True).stdout
+                    for c in clips[::max(1, len(clips) // 12)])
+    x = np.frombuffer(some, np.float32).reshape(-1, 2)
+
+    def noise(v) -> float:                       # level of the quietest tenth, in pieces of 10 ms
+        e = np.sqrt((v[:len(v) // 480 * 480].reshape(-1, 480) ** 2).mean(1))
+        return float(20 * np.log10(max(1e-6, np.percentile(e, 10))))
+    dual = {k: f"pan=stereo|c0={m}|c1={m}" for k, m in AUDIO_MIX.items()}
+    left, right = loudness(some, dual["left"]), loudness(some, dual["right"])
+    mix = sound.mix if channels == {2} else "keep"
+    chain, late = [dual[mix]] if mix != "keep" else [], 240       # samples the filters come late (limiter)
+    if sound.denoise:
+        v = {"mono": x.mean(1), "left": x[:, 0], "right": x[:, 1],
+             "keep": x[:, 0] if left >= right else x[:, 1]}[mix]
+        # afftdn wants the noise between -80 and -20 dB: bring it to -50 first
+        chain += ["highpass=f=80", f"volume={-50 - noise(v):.1f}dB", "afftdn=nr=12:nf=-45"]
+        late += 1200
+    before = loudness(some, "anull")
+    target = VOLUME.get(sound.volume, before)
+    gain = target - loudness(some, ",".join(chain) or "anull")
+    if before <= -70:                            # silence
+        return ["-c:a", "copy"]
+    text = {"keep": "Kanäle unverändert", "mono": "beide Kanäle gemischt", "left": "nur linker Kanal",
+            "right": "nur rechter Kanal"}[mix]
+    print(f"Ton: links {left:.0f} LUFS, rechts {right:.0f} LUFS; {text}"
+          + (", Rauschen unterdrückt" if sound.denoise else "") + f"; Lautstärke {before:.0f} -> {target:.0f} LUFS",
+          file=sys.stderr)
+    REP.event("audio", **asdict(sound), left=left, right=right, before=before, target=target, gain_db=round(gain, 1))
+    # aresample: the clips do not end exactly with an audio frame, without it sound and picture drift apart
+    return ["-af", ",".join(["aresample=48000:async=1000", *chain, f"volume={gain:.1f}dB",
+                             "alimiter=limit=0.89:level=disabled", f"atrim=start_sample={late}", "asetpts=PTS-STARTPTS"]),
+            "-c:a", "aac", "-b:a", "256k"]
+
+
+def audio_channels(path: Path) -> int:
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels",
+                          "-of", "csv=p=0", str(path)], capture_output=True, text=True).stdout.strip().strip(",")
+    return int(out) if out.isdigit() else 0
+
+
 def chapter_metadata(chapters: list[tuple[str, float, float]]) -> str:
     """ffmetadata text with one chapter per (title, start, end) in seconds."""
     lines = [";FFMETADATA1"]
@@ -1270,7 +1345,8 @@ def check_space(plans: list[SetPlan], folder: Path) -> None:
         print(hint.strip(), file=sys.stderr)
 
 
-def cut(plans: list[SetPlan], output: Path, keep_clips: bool, overlay=None, title: str | None = None) -> None:
+def cut(plans: list[SetPlan], output: Path, keep_clips: bool, overlay=None, title: str | None = None,
+        sound: Sound = Sound()) -> None:
     """Cut the segments of all sets (numbered across all videos, each one a
     chapter) and join them with stream copy. With overlay (a callable getting
     the clip list, the joined file and the temp dir) the joined video is
@@ -1313,12 +1389,13 @@ def cut(plans: list[SetPlan], output: Path, keep_clips: bool, overlay=None, titl
         joined = tmp / "joined.mp4" if overlay else output.resolve()
         REP.event("chapters", chapters=[{"title": t, "start": round(a, 3), "end": round(b, 3)}
                                         for t, a, b in chapters])
+        audio = audio_args(sound, clips)
         # faststart writes the whole file once more: not needed for a temporary one
         with Watch("join", sum(c.stat().st_size for c in clips), lambda: [joined]):
             run_ffmpeg(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
                         "-f", "ffmetadata", "-i", meta.name, "-map", "0:v", "-map", "0:a?", "-map_chapters", "1",
                         *(["-metadata", f"title={title}"] if title else []),
-                        "-c", "copy", *([] if overlay else ["-movflags", "+faststart"]), str(joined)], cwd=tmp)
+                        "-c:v", "copy", *audio, *([] if overlay else ["-movflags", "+faststart"]), str(joined)], cwd=tmp)
         if overlay:
             if not keep_clips:                   # already in joined.mp4: make room for the result
                 for c in clips:
@@ -1478,7 +1555,7 @@ def burn_scoreboard(plans: list[SetPlan], match_file: Path, output: Path, encode
                     width_ratio: float, position: str, font: str | None, font_bold: str | None,
                     title: str | None = None, sets: list[str] | None = None):
     """Returns the overlay callable for cut()."""
-    from scoreboard import Renderer, load_match
+    from scoreboard import Renderer, board_place, load_match
 
     match = load_match(match_file)
     if title:
@@ -1502,10 +1579,7 @@ def burn_scoreboard(plans: list[SetPlan], match_file: Path, output: Path, encode
         (tmp / "scoreboard.txt").write_text("".join(lines))
 
         sw, sh = r.size()
-        m = round(vw * 0.02)
-        x = m if position[1] == "l" else vw - sw - m
-        y = m if position[0] == "t" else vh - sh - m
-        x, y = x // 2 * 2, y // 2 * 2
+        x, y = board_place(vw, vh, sw, sh, position)
         fast = encoder.endswith("_nvenc") and gpu_works(burn_args(joined.name, x, y, encoder, hwaccel, True), tmp)
         print(f"burning in scoreboard ({len(events)} score changes) with {encoder}"
               + (", everything on the graphics card" if fast else ""), file=sys.stderr)
@@ -1979,6 +2053,11 @@ def main() -> None:
     c.add_argument("videos", type=Path, nargs="+")
     c.add_argument("-o", "--output", type=Path, required=True)
     c.add_argument("--keep-clips", action="store_true")
+    c.add_argument("--audio", choices=["keep", "mono", "left", "right"], default="keep",
+                   help="sound: unchanged, both channels mixed to mono, or only the left / right one on both sides")
+    c.add_argument("--denoise", action="store_true", help="reduce noise and rumble a little")
+    c.add_argument("--volume", choices=["keep", *VOLUME], default="keep",
+                   help="loudness: unchanged, or " + ", ".join(f"{k} = {v} LUFS" for k, v in VOLUME.items()))
     add_scoreboard(c)
     add_params(c)
 
@@ -2060,6 +2139,11 @@ def main() -> None:
     r.add_argument("--reanalyze", action="store_true", help="ignore existing CSVs")
     r.add_argument("--dry-run", action="store_true", help="analyze and check only, do not cut")
     r.add_argument("--keep-clips", action="store_true")
+    r.add_argument("--audio", choices=["keep", "mono", "left", "right"], default="keep",
+                   help="sound: unchanged, both channels mixed to mono, or only the left / right one on both sides")
+    r.add_argument("--denoise", action="store_true", help="reduce noise and rumble a little")
+    r.add_argument("--volume", choices=["keep", *VOLUME], default="keep",
+                   help="loudness: unchanged, or " + ", ".join(f"{k} = {v} LUFS" for k, v in VOLUME.items()))
     add_hw(r)
     add_scoreboard(r)
     add_params(r)
@@ -2247,7 +2331,8 @@ def cut_or_run(args, default_csv) -> None:
     if args.scoreboard:
         overlay = burn_scoreboard(plans, args.scoreboard, args.output, args.encoder, args.hwaccel,
                                   args.scoreboard_width, args.scoreboard_pos, args.font, args.font_bold, title, sets)
-    cut(plans, args.output, args.keep_clips, overlay, title)
+    cut(plans, args.output, args.keep_clips, overlay, title,
+        Sound(args.audio, args.denoise, args.volume))
     size = args.output.stat().st_size if args.output.exists() else None
     REP.event("written", output=str(args.output), bytes=size)
     print(f"written {args.output}")

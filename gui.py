@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import html as html_mod
 import importlib.util
+import io
 import json
 import os
 import queue
@@ -62,6 +63,8 @@ DEFAULTS = {
     "game": "",
     "top": "",
     "bottom": "",
+    "top_color": "#41ee15",
+    "bottom_color": "#2e22d3",
     "set_scores": "",
     "scoreboard": False,
     "first_server": "",
@@ -82,6 +85,9 @@ DEFAULTS = {
     "zones": str(APP_DIR / "zones.json"),
     "detector": "",
     "keep_clips": False,
+    "audio": "keep",
+    "denoise": False,
+    "volume": "keep",
     "detector_padding": False,
     "keep_end": True,
     "use_review": True,
@@ -95,6 +101,9 @@ DEFAULTS = {
 # pure logic (testable without a display)
 # --------------------------------------------------------------------------
 
+AUDIO = {"keep": "unverändert", "mono": "Mono: beide Kanäle mischen", "left": "Mono: nur linker Kanal",
+         "right": "Mono: nur rechter Kanal"}
+VOLUME = {"keep": "unverändert", "low": "leise", "medium": "mittel", "high": "laut"}
 CORNERS = {"tl": "oben links", "tr": "oben rechts", "bl": "unten links", "br": "unten rechts"}
 
 
@@ -278,11 +287,39 @@ def points_lines(text: str) -> list[str]:
     return out
 
 
+def carry_colors(old: dict, new_names: tuple[str, str]) -> tuple[str, str]:
+    """Jersey colours (top, bottom) after the names changed: a player who is
+    still there keeps the colour, also on the other side; others get the default."""
+    known = {old["bottom"]: old["bottom_color"], old["top"]: old["top_color"]}
+    return tuple(known.get(name) or DEFAULTS[key]
+                 for name, key in zip(new_names, ("top_color", "bottom_color")))
+
+
+def main_color(pixels: list[tuple[int, int, int]]) -> str:
+    """Median per channel as #rrggbb: single pixels of print or noise do not count."""
+    return "#" + "".join(f"{sorted(ch)[len(pixels) // 2]:02x}" for ch in zip(*pixels))
+
+
+def board_preview(frame, cfg: dict, percent: int):
+    """The frame (PIL image) with the scoreboard as it is burnt in, at a score
+    that shows everything: title, GAME POINT tab, serve triangle."""
+    from scoreboard import Match, Renderer, State, board_place
+    d = match_dict(cfg)
+    r = Renderer(Match(d["top"], d["bottom"], d["top_color"], d["bottom_color"], "top", d["best_of"], [], d["title"]),
+                 round(frame.width * percent / 100))
+    board = r.image(State(10, 8, 1, 0, d["first_server"] or "top", "GAME POINT"))
+    out = frame.convert("RGB")
+    out.paste(board, board_place(*out.size, *board.size, cfg["scoreboard_pos"]), board)
+    return out
+
+
 def match_dict(cfg: dict) -> dict:
     """The match file for ttcut.py --scoreboard."""
     return {
         "top": cfg["top"].strip() or "Oben",
         "bottom": cfg["bottom"].strip() or "Unten",
+        "top_color": cfg["top_color"],
+        "bottom_color": cfg["bottom_color"],
         "first_server": cfg["first_server"],
         "best_of": int(cfg["best_of"]),
         "title": title_for(cfg),
@@ -354,6 +391,12 @@ def build_command(cfg: dict, match_file: Path | None, dry_run: bool = False) -> 
     if cfg["scoreboard"] and match_file:
         args += ["--scoreboard", str(match_file), "--encoder", cfg["encoder"],
                  "--scoreboard-pos", cfg["scoreboard_pos"], "--scoreboard-width", cfg["scoreboard_width"]]
+    if cfg.get("audio", "keep") != "keep":
+        args += ["--audio", cfg["audio"]]
+    if cfg.get("denoise"):
+        args.append("--denoise")
+    if cfg.get("volume", "keep") != "keep":
+        args += ["--volume", cfg["volume"]]
     if not cfg.get("keep_end", True):
         args.append("--trim-end")
     if cfg.get("use_review", True):
@@ -608,7 +651,7 @@ def save_settings(cfg: dict) -> None:
 
 def main() -> None:
     import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
+    from tkinter import colorchooser, filedialog, messagebox, ttk
     from tkinter.scrolledtext import ScrolledText
 
     import report
@@ -734,6 +777,23 @@ def main() -> None:
     ttk.Button(fo, text="…", width=3, command=lambda: v["output"].set(
         filedialog.asksaveasfilename(defaultextension=".mp4", filetypes=[("MP4", "*.mp4")]) or v["output"].get())
     ).pack(side="left")
+    fsnd = ttk.Frame(fv)
+    fsnd.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+    ttk.Label(fsnd, text="Ton:").pack(side="left")
+
+    def choice(key: str, names: dict, width: int):
+        box = ttk.Combobox(fsnd, values=list(names.values()), width=width, state="readonly")
+        box.pack(side="left", padx=4)
+        box.set(names.get(v[key].get(), names["keep"]))
+
+        def pick(_e=None):
+            v[key].set(list(names)[box.current()])
+            box.selection_clear()
+        box.bind("<<ComboboxSelected>>", pick)
+    choice("audio", AUDIO, 27)
+    ttk.Label(fsnd, text="Lautstärke:").pack(side="left", padx=(8, 0))
+    choice("volume", VOLUME, 11)
+    ttk.Checkbutton(fsnd, text="Rauschen mindern", variable=v["denoise"]).pack(side="left", padx=8)
 
     # match type
     fm = ttk.LabelFrame(left, text="Spiel", padding=6)
@@ -774,6 +834,22 @@ def main() -> None:
     ttk.Entry(common, textvariable=v["top"]).grid(row=0, column=1, sticky="ew", padx=4)
     ttk.Label(common, text="Spieler unten:").grid(row=1, column=0, sticky="w")
     ttk.Entry(common, textvariable=v["bottom"]).grid(row=1, column=1, sticky="ew", padx=4)
+
+    def color_button(row: int, key: str, who: str):
+        def choose():
+            c = colorchooser.askcolor(color=v[key].get(), parent=root, title=f"Trikotfarbe {who}")[1]
+            if c:
+                v[key].set(c)
+
+        def show(*_):
+            btn.configure(bg=v[key].get(), activebackground=v[key].get())
+        ttk.Label(common, text="Trikot:").grid(row=row, column=2, sticky="e")
+        btn = tk.Button(common, width=4, relief="solid", borderwidth=1, command=choose)
+        btn.grid(row=row, column=3, padx=4, pady=1)
+        v[key].trace_add("write", show)
+        show()
+    color_button(0, "top_color", "oben")
+    color_button(1, "bottom_color", "unten")
     ttk.Label(common, text="Satzergebnisse (oben:unten):").grid(row=2, column=0, sticky="w")
     ttk.Entry(common, textvariable=v["set_scores"]).grid(row=2, column=1, sticky="ew", padx=4)
     ttk.Label(common, text="z. B. 9:11, 10:12, 11:9 – optional, dient zur Kontrolle der Erkennung; "
@@ -846,6 +922,10 @@ def main() -> None:
         elif new != old:                         # another match: nothing of the last one is valid
             v["first_server"].set("")
             points.delete("1.0", "end")
+        if new != old:
+            cols = carry_colors({k: v[k].get() for k in ("top", "bottom", "top_color", "bottom_color")}, new)
+            v["top_color"].set(cols[0])
+            v["bottom_color"].set(cols[1])
         v["top"].set(top)
         v["bottom"].set(bottom)
         v["set_scores"].set(", ".join(f"{a}:{b}" for a, b in scores))
@@ -895,6 +975,23 @@ def main() -> None:
     points.grid(row=3, column=0, columnspan=7, sticky="ew")
     points.insert("1.0", cfg.get("points", ""))
     fs.columnconfigure(6, weight=1)
+    look = ttk.Frame(fs)
+    look.grid(row=4, column=0, columnspan=7, sticky="w", pady=(6, 0))
+    ttk.Button(look, text="Vorschau im Video: Größe und Trikotfarben…",
+               command=lambda: preview_board()).pack(side="left")
+    size_lbl = ttk.Label(look)
+    size_lbl.pack(side="left", padx=8)
+
+    def board_percent() -> int:
+        try:
+            return min(60, max(10, round(float(v["scoreboard_width"].get()) * 100)))
+        except ValueError:
+            return 35
+
+    def show_size(*_):
+        size_lbl.configure(text=f"Größe: {board_percent()} % der Videobreite")
+    v["scoreboard_width"].trace_add("write", show_size)
+    show_size()
 
     # hardware + advanced
     fh = ttk.LabelFrame(left, text="Hardware", padding=6)
@@ -1366,6 +1463,133 @@ def main() -> None:
                 q.put(("call", apply))
             threading.Thread(target=work, daemon=True).start()
         show(pos[0])
+
+    # ---- scoreboard on a frame of the video: size, corner, jersey colours
+    def preview_board():
+        try:
+            from PIL import Image
+        except ImportError:
+            messagebox.showerror("Scoreboard-Vorschau", "Das Python-Paket pillow fehlt.")
+            return
+        vids = list(videos.get(0, "end"))
+        if not vids:
+            messagebox.showinfo("Scoreboard-Vorschau", "Keine Videos in der Liste.")
+            return
+        use_ffmpeg_dir(v["ffmpeg_dir"].get())
+        sel = videos.curselection()
+        path = vids[sel[0] if sel else 0]
+        width = min(1100, root.winfo_screenwidth() - 80) // 2 * 2
+        win = tk.Toplevel(root)
+        win.title(f"Scoreboard-Vorschau – {Path(path).name}")
+        win.configure(bg=colors()["bg"])
+        st = {"frame": None, "photo": None, "dur": None, "gen": 0, "draw": None, "load": None}
+
+        bar = ttk.Frame(win, padding=8)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="Größe:").grid(row=0, column=0, sticky="w")
+        size = ttk.Scale(bar, from_=10, to=60, length=300, value=board_percent())
+        size.grid(row=0, column=1, padx=4)
+        pct = ttk.Label(bar, width=22, text=f"{board_percent()} % der Videobreite")
+        pct.grid(row=0, column=2, sticky="w")
+        ttk.Label(bar, text="Ecke:").grid(row=0, column=3, padx=(12, 4))
+        place = ttk.Combobox(bar, values=list(CORNERS.values()), width=12, state="readonly")
+        place.grid(row=0, column=4)
+        place.set(CORNERS.get(v["scoreboard_pos"].get(), CORNERS["tl"]))
+        ttk.Label(bar, text="Stelle im Video:").grid(row=1, column=0, sticky="w", pady=(6, 0))
+        where = ttk.Scale(bar, from_=0, to=99, length=300, value=50)
+        where.grid(row=1, column=1, padx=4, pady=(6, 0))
+        at = ttk.Label(bar, text="lade …")
+        at.grid(row=1, column=2, columnspan=3, sticky="w", pady=(6, 0))
+
+        pick = ttk.Frame(win, padding=(8, 0, 8, 8))
+        pick.pack(fill="x")
+        ttk.Label(pick, text="Trikotfarbe: ins Trikot klicken für").pack(side="left")
+        pipette = tk.StringVar(value="top_color")
+        for key, name in (("top_color", v["top"].get().strip() or "Spieler oben"),
+                          ("bottom_color", v["bottom"].get().strip() or "Spieler unten")):
+            ttk.Radiobutton(pick, text=name, value=key, variable=pipette).pack(side="left", padx=(8, 2))
+        ttk.Label(pick, text="(von Hand ändern: Farbfeld „Trikot“ im Hauptfenster)").pack(side="left", padx=8)
+        pic = tk.Label(win, borderwidth=0, highlightthickness=0, bg=colors()["bg"])
+        pic.pack(padx=8, pady=(0, 8))
+
+        def draw():
+            st["draw"] = None
+            if st["frame"] is None:
+                return
+            buf = io.BytesIO()
+            board_preview(st["frame"], current(), board_percent()).save(buf, "PNG", compress_level=1)
+            st["photo"] = tk.PhotoImage(data=base64.b64encode(buf.getvalue()).decode("ascii"))
+            pic.configure(image=st["photo"])
+
+        def redraw(*_):
+            if st["draw"] is None:                  # several changes at once: draw once
+                st["draw"] = win.after(40, draw)
+
+        def resize(value):
+            p = round(float(value))
+            pct.configure(text=f"{p} % der Videobreite")
+            if p != board_percent():
+                v["scoreboard_width"].set(f"{p / 100:.2f}")
+        size.configure(command=resize)
+
+        def move(_e=None):
+            v["scoreboard_pos"].set(list(CORNERS)[place.current()])
+            corner.set(place.get())
+            place.selection_clear()
+        place.bind("<<ComboboxSelected>>", move)
+
+        def load():
+            st["load"] = None
+            st["gen"] += 1
+            gen, frac = st["gen"], float(where.get()) / 100
+            at.configure(text="lade …")
+
+            def work():
+                frame = None
+                try:
+                    if st["dur"] is None:
+                        st["dur"] = video_duration(path)
+                    sec = st["dur"] * frac
+                    frame = Image.open(io.BytesIO(grab_png(path, sec, width))).convert("RGB")
+                    text = f"{int(sec // 60)}:{int(sec % 60):02d} ({frac:.0%})"
+                except Exception as e:  # noqa: BLE001
+                    text = f"Fehler: {e}"
+
+                def apply():
+                    if not win.winfo_exists() or gen != st["gen"]:
+                        return
+                    at.configure(text=text)
+                    if frame is not None:
+                        st["frame"] = frame
+                        redraw()
+                q.put(("call", apply))
+            threading.Thread(target=work, daemon=True).start()
+
+        def seek(_value):
+            if st["load"] is not None:
+                win.after_cancel(st["load"])
+            st["load"] = win.after(250, load)       # when the slider rests
+        where.configure(command=seek)
+
+        def pick_color(e):
+            f = st["frame"]
+            if f is None or not (0 <= e.x < f.width and 0 <= e.y < f.height):
+                return
+            box = (max(0, e.x - 4), max(0, e.y - 4), min(f.width, e.x + 5), min(f.height, e.y + 5))
+            v[pipette.get()].set(main_color([f.getpixel((x, y)) for x in range(box[0], box[2])
+                                             for y in range(box[1], box[3])]))
+        pic.bind("<Button-1>", pick_color)
+
+        watched = [(v[k], v[k].trace_add("write", redraw)) for k in
+                   ("scoreboard_width", "scoreboard_pos", "top_color", "bottom_color", "top", "bottom",
+                    "event", "game", "first_server")]
+
+        def closed(e):
+            if e.widget is win:
+                for var, trace in watched:
+                    var.trace_remove("write", trace)
+        win.bind("<Destroy>", closed)
+        load()
 
     # ---- zones (and the detector's zones) with the pose model on one frame
     def preview_zones():

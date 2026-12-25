@@ -39,7 +39,7 @@ Das Pose-Modell `yolov8n-pose.pt` lädt ultralytics beim ersten Aufruf herunter.
 - **Oben:** FFmpeg-Ordner (leer = ffmpeg aus PATH oder aus einer winget-Installation; der Ordner gilt auch für ttcut) und Umschalter hell/dunkel. Fehlen Python-Pakete, erscheint ein Hinweis mit „Pakete jetzt installieren“ (`pip install -r requirements.txt`; für die GPU braucht torch die CUDA-Version, siehe GPU).
 - **Videos:** Dateien hinzufügen, entfernen und mit ▲/▼ in Aufnahme-Reihenfolge bringen; Ausgabedatei wählen. „Vorschau“ (oder Doppelklick) zeigt drei Bilder bei 35, 50 und 65 % jedes Videos, mit Blättern zwischen den Videos.
 - **Spiel:** Rundenspiel (Spielbericht-URL von mytischtennis.de/click-tt eintragen, „Spielbericht laden“, Spiel auswählen; Spielerfilter z. B. den eigenen Namen; oder „Runde durchsuchen…“: alle gespielten Begegnungen der Liga mit jedem Einzel und Doppel, durchsuchbar nach Verein, Spieler oder Datum; „Spieler hervorheben“ färbt die Spiele eines Spielers ein, „Nächstes Spiel ▼“ springt durch sie; Doppelklick übernimmt Spielbericht, Spiel, Namen und Satzergebnisse; die Liga-URL ist eine beliebige click-tt-Seite der Gruppe, z. B. die Tabelle; der Spielplan wird einen Tag in `~/.ttcut_league_cache.json` gehalten, „Aktualisieren“ lädt nur neue Spielberichte), Firmenrunde Karlsruhe oder Turnier / Vereinsmeisterschaft / freies Spiel (Veranstaltung und Runde frei eingeben, z. B. „Vereinsmeisterschaften Neureut 2026“). Namen und Satzergebnisse werden beim Rundenspiel aus dem Spielbericht übernommen, sonst von Hand eingetragen. Die Satzergebnisse prüfen die Zahl der erkannten Ballwechsel pro Satz.
-- **Scoreboard:** einbrennen ja/nein, erster Aufschlag im ersten Satz (Spieler auswählen), Best of, Einblenden (Ecke, in die das Scoreboard gezeichnet wird; hat nichts mit der Anzeigetafel der Halle zu tun). Die Punktfolge bleibt leer, wenn die Anzeigetafel in „Schnitt prüfen…“ gelesen wurde, sonst eine Zeile pro Satz aus T/B.
+- **Scoreboard:** einbrennen ja/nein, erster Aufschlag im ersten Satz (Spieler auswählen), Best of, Einblenden (Ecke, in die das Scoreboard gezeichnet wird; hat nichts mit der Anzeigetafel der Halle zu tun). „Vorschau im Video…“ zeigt das Scoreboard auf einem Bild des markierten Videos (Stelle wählbar, zuerst die Mitte): Größe in % der Videobreite, Ecke und Trikotfarben (ins Trikot klicken) ändern sich sofort im Bild und gelten für das Einbrennen. Die Punktfolge bleibt leer, wenn die Anzeigetafel in „Schnitt prüfen…“ gelesen wurde, sonst eine Zeile pro Satz aus T/B.
 - **Hardware:** „GPU erkennen“ stellt Erkennung (CUDA), Dekodierung (NVDEC) und Kodierung (NVENC) passend ein; beim ersten Start automatisch.
 - **Erweitert:** Glättungswerte, Zonendatei, Erkennungsmodell, „Aus Handschnitt lernen…“ und „Zonen zeigen“: ein Bild aus der Mitte des markierten Videos mit den Zonen (beim Modell dessen Zonen), erkannten Personen, Fußpunkten und Kniewinkeln, um zu prüfen, ob die Zonen zur Kamera passen und kein Spieler vom Nachbartisch darin steht.
 - **Nur prüfen** analysiert und vergleicht mit den Satzergebnissen, ohne zu schneiden. **Analysieren + Schneiden** erzeugt das Video. Die Ausgabe von ttcut erscheint rechts im Fenster.
@@ -94,6 +94,7 @@ Mit `--scoreboard MATCH.json` bei `cut` oder `run` wird ein Scoreboard im Stil v
 - `sets`: ein String pro Satz in Aufnahme-Reihenfolge, `T` = oben hat den Punkt gewonnen, `B` = unten. Leerzeichen sind erlaubt (z. B. in Fünfergruppen).
 - `first_server`: wer im ersten Satz zuerst aufschlägt (`top`/`bottom`); in jedem weiteren Satz schlägt der andere zuerst auf.
 - `best_of`: 3, 5 oder 7. Doppel: Namen als `"A / B"`.
+- `top_color` / `bottom_color`: Haupttrikotfarbe als `#rrggbb`; das Quadrat vor dem Namen läuft von dieser Farbe ins Schwarze. In der GUI: Farbfeld „Trikot“ neben dem Namen, oder in der Scoreboard-Vorschau im Videobild ins Trikot klicken.
 
 Regeln: Satzgewinn mit 11 Punkten und 2 Punkten Vorsprung, Aufschlagwechsel alle 2 Punkte, ab 10:10 nach jedem Punkt. Ein Satz, der laut Match-Datei nicht regelkonform endet, wird gemeldet. Stimmt die Zahl der erkannten Sätze oder Ballwechsel pro Satz nicht mit der Match-Datei überein, bricht `cut` mit einer Meldung ab: dann erst die Erkennung prüfen (`segments`, `eval`) oder die Punktfolge korrigieren.
 
@@ -106,6 +107,9 @@ Das Einbrennen kodiert das Video neu. Auf der CPU (`libx264`) dauert das in 4K e
 | Option | Standard | Bedeutung |
 |---|---|---|
 | `--encoder` | `libx264` | `h264_nvenc` / `hevc_nvenc` für NVIDIA |
+| `--audio` | `keep` | Ton (die drei Ton-Optionen gehen auch ohne Scoreboard): unverändert, `mono` (beide Kanäle mischen), `left` / `right` (nur dieser Kanal auf beiden Seiten) |
+| `--volume` | `keep` | Lautheit: `low` −24, `medium` −20, `high` −16 LUFS |
+| `--denoise` | aus | Rauschen und Brummen etwas mindern, abgestimmt auf den gemessenen Rauschpegel |
 | `--scoreboard-width` | 0,35 | Breite als Anteil der Videobreite |
 | `--scoreboard-pos` | `tl` | Ecke: `tl`, `tr`, `bl`, `br` |
 | `--font` / `--font-bold` | Helvetica-ähnliche Systemschrift | eigene Schriftdateien, z. B. `fonts/Helvetica-Bold.ttf` aus dem Scoreboard-Repo |
