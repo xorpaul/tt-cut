@@ -1158,14 +1158,46 @@ def improve(training: Path, detector: Path | None, zones: dict, out: Path, miss_
     return better
 
 
-def encoder_args(encoder: str) -> list[str]:
+def encoder_args(encoder: str, on_gpu: bool = False) -> list[str]:
     presets = {
         "libx264": ["-preset", "veryfast", "-crf", "20"],
         "libx265": ["-preset", "fast", "-crf", "22"],
-        "h264_nvenc": ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "21", "-b:v", "0"],
-        "hevc_nvenc": ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "23", "-b:v", "0"],
+        "h264_nvenc": ["-preset", "p3", "-tune", "hq", "-multipass", "disabled", "-rc", "vbr", "-cq", "21", "-b:v", "0"],
+        "hevc_nvenc": ["-preset", "p3", "-tune", "hq", "-multipass", "disabled", "-rc", "vbr", "-cq", "23", "-b:v", "0"],
     }
-    return ["-c:v", encoder, *presets.get(encoder, []), "-pix_fmt", "yuv420p"]
+    return ["-c:v", encoder, *presets.get(encoder, []), *([] if on_gpu else ["-pix_fmt", "yuv420p"])]
+
+
+def burn_args(joined: str, x: int, y: int, encoder: str, hwaccel: str, gpu: bool) -> list[str]:
+    """ffmpeg inputs, filter and encoder for the scoreboard. gpu: the frames
+    never leave the graphics card (NVDEC, overlay_cuda, NVENC), otherwise
+    every frame is copied to the CPU for the overlay."""
+    board = ["-f", "concat", "-safe", "0", "-i", "scoreboard.txt"]
+    colour = "[1:v]scale=out_color_matrix=bt709:out_range=tv,format=yuva420p"
+    if gpu:
+        return ["-init_hw_device", "cuda=gpu", "-filter_hw_device", "gpu",
+                "-hwaccel", "cuda", "-hwaccel_device", "gpu", "-hwaccel_output_format", "cuda",
+                "-extra_hw_frames", "8", "-i", joined, *board, "-filter_complex",
+                f"{colour},hwupload_cuda[s];[0:v]scale_cuda=format=yuv420p[b];"
+                f"[b][s]overlay_cuda=x={x}:y={y}:eof_action=repeat[v]",
+                "-map", "[v]", *encoder_args(encoder, on_gpu=True)]
+    return [*hwaccel_args(hwaccel), "-i", joined, *board, "-filter_complex",
+            f"{colour}[s];[0:v][s]overlay={x}:{y}:eof_action=repeat[v]", "-map", "[v]", *encoder_args(encoder)]
+
+
+def gpu_works(args: list[str], cwd: Path) -> bool:
+    """Try one second: depends on the card, the driver, ffmpeg and the video."""
+    try:
+        r = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", *args, "-t", "1", "-f", "null", "-"], cwd=cwd,
+                           capture_output=True, text=True, errors="replace", timeout=60)
+        err = r.stderr.strip()[-600:] if r.returncode else ""
+    except (OSError, subprocess.SubprocessError) as e:
+        err = str(e)
+    if err:
+        print(f"Scoreboard: Einbrennen ganz auf der Grafikkarte geht hier nicht, nehme den langsameren Weg ({err})",
+              file=sys.stderr)
+    REP.event("burn_gpu", ok=not err, error=err)
+    return not err
 
 
 def cut(plans: list[SetPlan], output: Path, keep_clips: bool, overlay=None, title: str | None = None) -> None:
@@ -1387,16 +1419,16 @@ def burn_scoreboard(plans: list[SetPlan], match_file: Path, output: Path, encode
         m = round(vw * 0.02)
         x = m if position[1] == "l" else vw - sw - m
         y = m if position[0] == "t" else vh - sh - m
-        print(f"burning in scoreboard ({len(events)} score changes) with {encoder}", file=sys.stderr)
+        x, y = x // 2 * 2, y // 2 * 2
+        fast = encoder.endswith("_nvenc") and gpu_works(burn_args(joined.name, x, y, encoder, hwaccel, True), tmp)
+        print(f"burning in scoreboard ({len(events)} score changes) with {encoder}"
+              + (", everything on the graphics card" if fast else ""), file=sys.stderr)
         REP.event("scoreboard", events=[{"t": round(t, 3), "score": f"{st.top_points}:{st.bottom_points}",
                                          "games": f"{st.top_games}:{st.bottom_games}", "server": st.server,
                                          "flag": st.flag} for t, st in events])
         encode_with_progress(["ffmpeg", "-v", "error", "-nostats", "-progress", "pipe:1", "-y",
-                              *hwaccel_args(hwaccel), "-i", joined.name,
-                              "-f", "concat", "-safe", "0", "-i", "scoreboard.txt",
-                              "-filter_complex", f"[0:v][1:v]overlay={x}:{y}:eof_action=repeat:format=auto[v]",
-                              "-map", "[v]", "-map", "0:a?", "-map_chapters", "0", "-map_metadata", "0",
-                              *encoder_args(encoder),
+                              *burn_args(joined.name, x, y, encoder, hwaccel, fast),
+                              "-map", "0:a?", "-map_chapters", "0", "-map_metadata", "0",
                               "-c:a", "copy", "-movflags", "+faststart", str(output.resolve())],
                              total, tmp)
 

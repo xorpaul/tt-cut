@@ -89,7 +89,7 @@ Pausen länger als `--set-gap` trennen die Sätze, auch wenn mehrere Sätze in e
 
 Fehlt `sets` in der Match-Datei, kommt der Spielstand von der Anzeigetafel in der Halle (`<video>.ttcut.board.json`, entsteht in `review` mit „Tafel markieren…“; ein Satz pro Video). Wer links auf der Tafel steht, ergibt sich aus den Satzergebnissen, sonst fragt die Prüfseite danach. Weicht der Spielbericht von der Tafel ab, gilt die Tafel; Prüfseite und Log weisen darauf hin. Stimmt die Zahl der Ballwechsel nicht mit den Punkten überein, bricht `cut` vor dem Schneiden ab und nennt den Satz.
 
-Mit `--scoreboard MATCH.json` bei `cut` oder `run` wird ein Scoreboard im Stil von `tabletennis_scoreboard_obs` ins Video gezeichnet: Namen, Farbe, Aufschlag-Pfeil, Sätze (orange), Punkte, GAME POINT / MATCH POINT. Jeder erkannte Ballwechsel ist ein Punkt; wer ihn gewonnen hat, steht in der Match-Datei (Vorlage: [match.example.json](match.example.json)):
+Mit `--scoreboard MATCH.json` bei `cut` oder `run` wird ein Scoreboard im Stil von `tabletennis_scoreboard_obs` ins Video gezeichnet: Namen, Farbe, Aufschlag-Pfeil, Sätze (orange), Punkte, GAME POINT / MATCH POINT. Mit `h264_nvenc` oder `hevc_nvenc` läuft das Einbrennen ganz auf der Grafikkarte; geht das nicht, steht der Grund im Log und das Scoreboard wird auf dem Prozessor eingezeichnet (langsamer). Jeder erkannte Ballwechsel ist ein Punkt; wer ihn gewonnen hat, steht in der Match-Datei (Vorlage: [match.example.json](match.example.json)):
 
 - `sets`: ein String pro Satz in Aufnahme-Reihenfolge, `T` = oben hat den Punkt gewonnen, `B` = unten. Leerzeichen sind erlaubt (z. B. in Fünfergruppen).
 - `first_server`: wer im ersten Satz zuerst aufschlägt (`top`/`bottom`); in jedem weiteren Satz schlägt der andere zuerst auf.
