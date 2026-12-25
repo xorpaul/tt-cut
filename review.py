@@ -92,7 +92,7 @@ class Proxies:
             self.proc.wait()
 
 
-BOARD_VERSION = 2              # older readings could be bent to the reported result: read again
+BOARD_VERSION = 3              # older readings could be bent to the reported result: read again
 
 
 def board_path(video: Path) -> Path:
@@ -119,6 +119,8 @@ class Boards:
                     own = bool(b.get("own"))
                     it["board"] = {"quad": b["quad"] if own or not search else None, "own": own, "status": "wartet"}
                     self.queue.append(k)
+                elif search and b.get("none") and b.get("version") != BOARD_VERSION:
+                    raise ValueError("not found by an older version: search again")
             except (OSError, ValueError, KeyError):
                 if search:
                     it["board"] = {"quad": None, "own": False, "status": "wird gesucht"}
@@ -152,7 +154,8 @@ class Boards:
             self.items[i]["board"] = None
             if i in self.queue:
                 self.queue.remove(i)
-            board_path(self.items[i]["path"]).write_text('{"none": true}', encoding="utf-8")
+            board_path(self.items[i]["path"]).write_text(
+                json.dumps({"none": True, "version": BOARD_VERSION}), encoding="utf-8")
 
     def work(self) -> None:
         while True:
@@ -197,7 +200,7 @@ class Boards:
                     it["board"] = new
                     if not new["status"] or new.get("none"):
                         try:
-                            keep = {"none": True} if new.get("none") else new
+                            keep = {"none": True, "version": BOARD_VERSION} if new.get("none") else new
                             board_path(it["path"]).write_text(json.dumps(keep), encoding="utf-8")
                         except OSError as e:
                             print(f"{it['name']}: scoreboard not saved: {e}", file=sys.stderr)
@@ -478,8 +481,12 @@ function spots(){const al=align(),b=W().board,off=al?al.extra.length+al.missing.
     e.textContent=fmt(d.t)+"  "+d.why;e.onclick=()=>{seek(d.t-1.5);v.play().catch(()=>{})};return e}));
   if(!L.length)$("spots").textContent="keine";
   $("bdel").style.display=b&&!b.none?"":"none";$("bmark").textContent=b&&b.points?"Neu markieren…":"Tafel markieren…";
-  $("board").textContent=!b?"Steht im Bild eine Tafel, kann ttcut den Spielstand mitlesen.":b.status?"Tafel: "+b.status+(b.none?". Steht eine im Bild, bitte markieren.":b.status.startsWith("nicht")?".":" …"):
-    b.points.length+" Punkte bis "+b.final[0]+":"+b.final[1]+" gelesen. "+(!trust?"Passt schlecht zu den Ballwechseln ("+off+" Abweichungen), deshalb ohne Hinweise. Bitte neu markieren.":off?"Abweichungen stehen unten.":"Passt zu allen Ballwechseln.");whoLeft()}
+  $("board").textContent=!b?"Steht im Bild eine Tafel, kann ttcut den Spielstand mitlesen.":b.status?"Tafel: "+b.status+(b.none?". Steht eine im Bild, bitte markieren.":b.status.startsWith("nicht")?".":" "):
+    b.points.length+" Punkte bis "+b.final[0]+":"+b.final[1]+" gelesen. "+(!trust?"Passt schlecht zu den Ballwechseln ("+off+" Abweichungen), deshalb ohne Hinweise. Bitte neu markieren.":off?"Abweichungen stehen unten.":"Passt zu allen Ballwechseln.");
+  if(busy(W())){const e=document.createElement("span");e.id="dots";$("board").append(e);dots()}whoLeft()}
+// . .. ... while the board is searched or read; by the clock, so that redrawing does not restart it
+function dots(){const e=$("dots");if(e)e.textContent=".".repeat(1+Math.floor(Date.now()/500)%3)}
+setInterval(dots,100);
 const busy=w=>w.board&&w.board.status&&!w.board.status.startsWith("nicht");
 function whoLeft(){const b=W().board,box=$("who");box.replaceChildren();if(!b||!b.points)return;const[x,y]=b.final,s=new Set(),Q=W().results;
   // like side_of() in board.py: the reported result may be wrong, the nearest one counts

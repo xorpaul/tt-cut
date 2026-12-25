@@ -31,7 +31,9 @@ All notable changes to this project are documented in this file. The format is b
 - GUI: the window is as high as its contents but never higher than the screen; the start buttons stay visible at the bottom and the settings scroll when there is not enough room.
 - Scoreboard burn-in without typing the points: an empty point sequence is taken from the scoreboard read in the hall; the first server is chosen by name and has to be chosen again for every new match.
 - The scoreboard in the hall is found automatically (`review --find-board`, checkbox in the GUI, on by default): two numbers side by side that change during the video, accepted only when they read like a set.
-- Scoreboard in the hall: follows a board that is pushed during the set; the board counts when the match report has another result (said on the review page and in the log); a result is no longer bent to the report. When a mark holds the whole board and not just the numbers, the numbers are searched. Readings of older versions are redone.
+- Scoreboard in the hall: follows a board that is pushed during the set; the board counts when the match report has another result (said on the review page and in the log); a result is no longer bent to the report. When a mark holds the whole board and not just the numbers, the numbers are searched. Readings of older versions, also "not found", are redone.
+- Scoreboard search: the size of the numbers is fitted after the place is found, so that a set is also read without help from another one; the reported result is used only to add points that are hidden or hardly visible, and only if it fits the pictures.
+- Review: moving dots while the scoreboard is searched or read.
 - Review: points turned late on the scoreboard no longer cause false hints; hints the board has settled are dropped.
 - Review: speed menu with 1×, 1.5×, 2×, 2.5× and 3×, opens on mouse over. GUI: corner of the burnt-in scoreboard in words.
 - League browser: field for a player's name that colours all their games, with "Nächstes Spiel ▼" and "nur diese Spiele zeigen"; the name is shared with the filter in the main window and saved.
