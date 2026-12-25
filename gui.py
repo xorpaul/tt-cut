@@ -1017,6 +1017,7 @@ def main() -> None:
             q.put(("gpu", detect_gpu()))
         threading.Thread(target=work, daemon=True).start()
     ttk.Button(fh, text="GPU erkennen", command=gpu_detect).grid(row=0, column=6, padx=4)
+    ttk.Button(fh, text="Geschwindigkeit testen…", command=lambda: speed_window()).grid(row=0, column=7, padx=4)
 
     fa = ttk.LabelFrame(left, text="Erweitert", padding=6)
     fa.pack(fill="x")
@@ -1182,9 +1183,14 @@ def main() -> None:
             match_file = Path(c["output"]).with_suffix(".match.json")
             match_file.write_text(json.dumps(match_dict(c), indent=2, ensure_ascii=False), encoding="utf-8")
             log(f"Match-Datei: {match_file}")
-        def done():                     # league match cut: offer title, description and upload
-            if not dry_run and c["match_type"] == "league" and state["report"] and match_box.current() >= 0:
+        def done():                     # league match finished: offer title, description and upload
+            if dry_run or c["match_type"] != "league" or not state["report"] or match_box.current() < 0:
+                return
+            if c["scoreboard"]:
                 root.after(300, youtube_window)
+            else:                       # the scoreboard may still be added elsewhere, e.g. with OBS
+                log("Titel, Beschreibung und Upload für YouTube: Knopf „YouTube…“ beim Spiel, auch später "
+                    "und für ein anderes Video, z. B. aus OBS.")
         launch([build_command(c, match_file, dry_run)], ProgressModel(c["scoreboard"], dry_run), done)
 
     def launch(cmds: list[list[str]], model, after=None):
@@ -1477,11 +1483,29 @@ def main() -> None:
 
     # ---- title and description for YouTube, with the QTTR values of the players
     def youtube_window():
-        rep, i = state["report"], match_box.current()
-        if rep is None or i < 0:
+        i = match_box.current()
+        if state["report"] is not None and i >= 0:
+            youtube_for(state["report"], state["matches"][i])
+            return
+        # after a restart: the match of the last time, without touching the settings of the main window
+        url, label = v["report_url"].get().strip(), v["game"].get().strip()
+        if not url or not label:
             messagebox.showinfo("YouTube", "Bitte zuerst den Spielbericht laden und das Spiel auswählen.")
             return
-        m = state["matches"][i]
+        log(f"Lade Spielbericht {url}")
+
+        def work():
+            try:
+                rep = report.fetch(url)
+                m = next((m for m in rep.matches if m.label == label), None)
+                if m is None:
+                    raise ValueError(f"Spiel {label} steht nicht in diesem Bericht, bitte „Spielbericht laden“")
+                q.put(("call", lambda: youtube_for(rep, m)))
+            except Exception as e:  # noqa: BLE001
+                q.put(("error", f"Spielbericht konnte nicht geladen werden: {e}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def youtube_for(rep, m):
         own = v["player_filter"].get().strip()
         win = tk.Toplevel(root)
         win.title(f"YouTube – {m.label}")
@@ -1567,10 +1591,18 @@ def main() -> None:
         fu = ttk.LabelFrame(body, text="Auf YouTube hochladen (privat, veröffentlichen in YouTube Studio)", padding=6)
         fu.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         fu.columnconfigure(1, weight=1)
-        path = Path(v["output"].get())
+        file = tk.StringVar(value=v["output"].get())         # any video, e.g. one recorded with OBS
+
+        def choose_file():
+            old = Path(file.get()) if file.get() else None
+            f = filedialog.askopenfilename(parent=win, title="Video zum Hochladen",
+                                           initialdir=str(old.parent) if old and old.parent.is_dir() else None,
+                                           filetypes=[("Videos", "*.mp4 *.mkv *.mov *.MP4 *.MKV *.MOV"), ("Alle", "*.*")])
+            if f:
+                file.set(f)
         ttk.Label(fu, text="Video:").grid(row=0, column=0, sticky="w")
-        ttk.Label(fu, text=str(path) if v["output"].get() else "keine Ausgabedatei gewählt").grid(
-            row=0, column=1, columnspan=2, sticky="w", padx=4)
+        ttk.Entry(fu, textvariable=file).grid(row=0, column=1, sticky="ew", padx=4)
+        ttk.Button(fu, text="…", width=3, command=choose_file).grid(row=0, column=2)
         ttk.Label(fu, text="Zugangsdatei:").grid(row=1, column=0, sticky="w")
         ttk.Entry(fu, textvariable=v["youtube_client"]).grid(row=1, column=1, sticky="ew", padx=4)
         ttk.Button(fu, text="…", width=3, command=lambda: v["youtube_client"].set(filedialog.askopenfilename(
@@ -1582,6 +1614,8 @@ def main() -> None:
         bar.grid(row=2, column=1, columnspan=2, sticky="ew", padx=4, pady=(6, 0))
         up_lbl = ttk.Label(fu, text="Einrichtung der Zugangsdatei: siehe README, „YouTube“")
         up_lbl.grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+        file.trace_add("write", lambda *_: None if up["busy"] else up_btn.configure(state="normal"))
 
         def post(fn):
             q.put(("call", lambda: fn() if win.winfo_exists() else None))
@@ -1595,8 +1629,10 @@ def main() -> None:
             if state["proc"]:
                 messagebox.showinfo("Hochladen", "Bitte warten, bis der laufende Schnitt fertig ist.", parent=win)
                 return
-            if not v["output"].get() or not path.is_file():
-                messagebox.showerror("Hochladen", "Das fertige Video gibt es noch nicht.", parent=win)
+            path = Path(file.get().strip())
+            if not path.is_file():
+                messagebox.showerror("Hochladen", "Bitte das fertige Video auswählen, diese Datei gibt es nicht.",
+                                     parent=win)
                 return
             head, text = title.get().strip(), desc.get("1.0", "end").strip()
             try:
