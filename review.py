@@ -25,7 +25,7 @@ NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}   # CREATE_
 
 
 def proxy_path(video: Path) -> Path:
-    return video.with_suffix(".ttcut.proxy.mp4")
+    return video.with_suffix(".ttcut.proxy1080.mp4")
 
 
 class Proxies:
@@ -60,8 +60,8 @@ class Proxies:
         part = out.with_name(out.name + ".part")
         print(f"kleine Kopie von {video.name} …", file=sys.stderr)
         cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-progress", "pipe:1", *hwaccel, "-i", str(video),
-               "-map", "0:v:0", "-map", "0:a:0?", "-vf", "fps=30,scale=960:-2,format=yuv420p",
-               "-c:v", "libx264", "-preset", "veryfast", "-crf", "27", "-g", "15", "-c:a", "aac", "-b:a", "96k",
+               "-map", "0:v:0", "-map", "0:a:0?", "-vf", "scale='min(1920,iw)':-2,format=yuv420p", "-fpsmax", "60",
+               "-c:v", "libx264", "-preset", "veryfast", "-crf", "25", "-g", "30", "-c:a", "aac", "-b:a", "96k",
                "-ac", "2", "-movflags", "+faststart", "-f", "mp4", str(part)]
         tail: list[str] = []
         try:
@@ -78,6 +78,7 @@ class Proxies:
             rc, tail = 1, [str(e)]
         if rc == 0:
             os.replace(part, out)
+            video.with_suffix(".ttcut.proxy.mp4").unlink(missing_ok=True)   # 540p copy of older versions
             self.progress[i] = 1.0
             return ""
         part.unlink(missing_ok=True)
@@ -91,15 +92,15 @@ class Proxies:
             self.proc.wait()
 
 
-def clean_rallies(raw, duration: float) -> list[tuple[float, float]]:
+def clean_rallies(raw, duration: float) -> list[tuple[float, float, bool]]:
     """Sorted, inside the video, not overlapping; raises ValueError on nonsense."""
-    out: list[tuple[float, float]] = []
-    for a, b in sorted((float(a), float(b)) for a, b in raw):
+    out: list[tuple[float, float, bool]] = []
+    for a, b, let in sorted((float(r[0]), float(r[1]), len(r) > 2 and bool(r[2])) for r in raw):
         if not (a == a and b == b):
             raise ValueError("not a number")
         a, b = max(0.0, a, out[-1][1] if out else 0.0), min(duration, b)
         if b - a >= 0.1:
-            out.append((round(a, 2), round(b, 2)))
+            out.append((round(a, 2), round(b, 2), let))
     return out
 
 
@@ -212,7 +213,7 @@ def serve(items: list[dict], save, hwaccel: list[str], open_browser: bool = True
                     threading.Thread(target=server.shutdown, daemon=True).start()
                 else:
                     self.reply(404, b"", "text/plain")
-            except (ValueError, KeyError, TypeError) as e:
+            except (ValueError, KeyError, TypeError, IndexError) as e:
                 self.json({"error": f"ungültige Daten: {e}"}, 400)
             except OSError as e:
                 self.json({"error": str(e)}, 500)
@@ -239,7 +240,7 @@ def serve(items: list[dict], save, hwaccel: list[str], open_browser: bool = True
 PAGE = r"""<!DOCTYPE html>
 <html lang="de"><head><meta charset="utf-8"><title>Schnitt prüfen</title>
 <style>
-:root{--bg:#17191c;--panel:#22252a;--line:#3a3f47;--fg:#e8e8e6;--mut:#a2a8b0;--ral:#3f9b6c;--sel:#e0a93b;--head:#f2f2f2;--warn:#e07a5f}
+:root{--bg:#17191c;--panel:#22252a;--line:#3a3f47;--fg:#e8e8e6;--mut:#a2a8b0;--ral:#3f9b6c;--sel:#e0a93b;--head:#f2f2f2;--warn:#e07a5f;--let:#7d8fb3}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 "Segoe UI",system-ui,sans-serif;height:100vh;display:flex;flex-direction:column}
 button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:5px;padding:5px 10px;font:inherit;cursor:pointer}
@@ -273,6 +274,7 @@ canvas{display:block;width:100%;background:var(--panel);border-radius:4px;touch-
 <div><span>Ballwechsel geht bis hier</span><span><kbd>E</kbd></span></div>
 <div><span>Neuer Ballwechsel ab hier</span><span><kbd>I</kbd></span></div>
 <div><span>Hier teilen</span><span><kbd>T</kbd></span></div>
+<div><span>Netzangabe (nicht schneiden)</span><span><kbd>L</kbd></span></div>
 <div><span>Markierten löschen</span><span><kbd>Entf</kbd></span></div>
 <div><span>Rückgängig</span><span><kbd>Strg</kbd>+<kbd>Z</kbd></span></div>
 <div><span>Pausen überspringen</span><span><kbd>V</kbd></span></div>
@@ -303,10 +305,11 @@ function flush(){clearTimeout(timer);const todo=[...pending.keys()];pending.clea
     if(!a.ok)throw new Error((await a.json()).error||a.status)}
     catch(e){ok=false;pending.set(i,true);say("Nicht gespeichert: "+e.message,true)}}
     if(ok&&todo.length&&!pending.size)say("gespeichert");return ok&&!pending.size});return chain}
-function info(){const c=R().length,p=W().points;$("count").textContent=c+" Ballwechsel"+(p==null?"":" / "+p+" Punkte");
+const num=w=>w.rallies.filter(r=>!r[2]).length;
+function info(){const c=num(W()),p=W().points,l=R().length-c;$("count").textContent=c+" Ballwechsel"+(p==null?"":" / "+p+" Punkte")+(l?" + "+l+(l>1?" Netzangaben":" Netzangabe"):"");
   $("count").className=p!=null&&c!==p?"off":"";$("done").checked=W().done;tabs()}
 function tabs(){$("tabs").replaceChildren(...vids.map((w,i)=>{const b=document.createElement("button");
-  b.textContent=(w.done?"✓ ":"")+w.name+(w.points!=null&&w.points!==w.rallies.length?"  ("+w.rallies.length+"/"+w.points+")":"");
+  b.textContent=(w.done?"✓ ":"")+w.name+(w.points!=null&&w.points!==num(w)?"  ("+num(w)+"/"+w.points+")":"");
   b.className=i===n?"on":"";b.onclick=()=>open_(i);return b}))}
 function open_(i){n=i;sel=-1;v.pause();v.removeAttribute("src");v.load();v.dataset.i="";
   $("spots").replaceChildren(...W().doubtful.map(d=>{const b=document.createElement("button");
@@ -322,7 +325,7 @@ async function progress(){if(closed)return;try{const a=await(await fetch(api("/p
 setInterval(()=>{if(n>=0&&!(ready[n]>=1))progress()},1000);
 function seek(t){v.currentTime=clamp(t,0,W().duration-0.05)}
 function toggle(){v.paused?v.play().catch(()=>{}):v.pause()}
-function jump(dir){const e=R().flat(),t=v.currentTime+1.5;
+function jump(dir){const e=R().flatMap(r=>[r[0],r[1]]),t=v.currentTime+1.5;
   const x=dir>0?e.find(b=>b>t+0.3):e.filter(b=>b<t-0.8).pop();if(x!=null){seek(x-1.5);v.play().catch(()=>{})}}
 function setStart(){const t=v.currentTime;let i=at(t);if(i<0)i=R().findIndex(r=>r[0]>t);if(i<0)return say("Hier folgt kein Ballwechsel. Mit I einfügen.");
   if(R()[i][1]-t<0.3)return say("Zu nah am Ende dieses Ballwechsels.");remember();sel=i;R()[i][0]=t;changed()}
@@ -332,7 +335,10 @@ function insert(){const t=v.currentTime;if(at(t)>=0)return say("Hier ist schon e
   const nx=R().find(r=>r[0]>t),e=Math.min(t+5,nx?nx[0]:W().duration);if(e-t<0.3)return;
   remember();const r=[t,e];R().push(r);sel=R().length-1;changed();say("Eingefügt. Weiterspielen und am Ende E drücken.")}
 function split(){const t=v.currentTime,i=at(t);if(i<0||t-R()[i][0]<0.3||R()[i][1]-t<0.3)return;
-  remember();const e=R()[i][1];R()[i][1]=t;R().splice(i+1,0,[t,e]);sel=i+1;changed()}
+  remember();const e=R()[i][1];R()[i][1]=t;R().splice(i+1,0,[t,e,R()[i][2]]);sel=i+1;changed();
+  say("Geteilt. Zum Anfang des zweiten Ballwechsels gehen und A drücken.")}
+function letServe(){const t=v.currentTime,i=sel>=0&&R()[sel][0]<=t&&t<=R()[sel][1]?sel:at(t)>=0?at(t):sel;
+  if(i<0)return say("Hier ist kein Ballwechsel.");remember();sel=i;R()[i][2]=!R()[i][2];changed()}
 function del(){const i=sel>=0?sel:at(v.currentTime);if(i<0)return;remember();R().splice(i,1);sel=-1;changed()}
 function undo(){const u=W().undo.pop();if(u){W().rallies=JSON.parse(u);sel=-1;changed()}}
 function setSkip(){skip=!skip;$("skip").textContent="Pausen überspringen: "+(skip?"an":"aus")}
@@ -340,7 +346,7 @@ function rate(){const s=[1,1.5,2];v.defaultPlaybackRate=v.playbackRate=s[(s.inde
 document.addEventListener("keydown",e=>{if(n<0||closed)return;const k=e.key.toLowerCase();
   if((e.ctrlKey||e.metaKey)&&k==="z"){e.preventDefault();return undo()} if(e.ctrlKey||e.metaKey||e.altKey)return;
   const f={" ":toggle,arrowleft:()=>seek(v.currentTime-(e.shiftKey?.1:1)),arrowright:()=>seek(v.currentTime+(e.shiftKey?.1:1)),
-    n:()=>jump(1),p:()=>jump(-1),a:setStart,e:setEnd,i:insert,t:split,delete:del,backspace:del,v:setSkip,s:rate}[k];
+    n:()=>jump(1),p:()=>jump(-1),a:setStart,e:setEnd,i:insert,t:split,l:letServe,delete:del,backspace:del,v:setSkip,s:rate}[k];
   if(f){e.preventDefault();if(document.activeElement)document.activeElement.blur();f()}});
 $("play").onclick=toggle;$("skip").onclick=setSkip;$("rate").onclick=rate;v.onclick=toggle;
 v.onplay=()=>$("play").textContent="Pause";v.onpause=()=>$("play").textContent="Abspielen";
@@ -357,15 +363,15 @@ $("cut").onclick=()=>finish(true);$("close").onclick=()=>finish(false);
 addEventListener("beforeunload",e=>{if(pending.size&&!closed)e.preventDefault()});
 
 const css=getComputedStyle(document.documentElement),C=x=>css.getPropertyValue(x).trim();
-const col={ral:C("--ral"),sel:C("--sel"),head:C("--head"),mut:C("--mut"),line:C("--line"),warn:C("--warn")};
+const col={ral:C("--ral"),sel:C("--sel"),head:C("--head"),mut:C("--mut"),line:C("--line"),warn:C("--warn"),let:C("--let")};
 function fit(c){const r=devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;if(c.width!==Math.round(w*r)||c.height!==Math.round(h*r)){c.width=Math.round(w*r);c.height=Math.round(h*r)}
   const g=c.getContext("2d");g.setTransform(r,0,0,r,0,0);g.clearRect(0,0,w,h);return[g,w,h]}
 let left=0;
 function draw(){requestAnimationFrame(draw);if(n<0||closed)return;const t=v.currentTime,d=W().duration;
-  if(skip&&!v.paused&&!v.seeking&&at(t)<0){const nx=R().find(r=>r[0]>t);if(nx)v.currentTime=nx[0]+.01;else v.pause()}
+  if(skip&&!v.paused&&!v.seeking&&!R().some(r=>!r[2]&&r[0]<=t&&t<=r[1])){const nx=R().find(r=>!r[2]&&r[0]>t);if(nx)v.currentTime=nx[0]+.01;else v.pause()}
   $("time").textContent=fmt(t)+" / "+fmt(d);
   let[g,w,h]=fit($("all"));
-  R().forEach((r,i)=>{g.fillStyle=i===sel?col.sel:col.ral;g.fillRect(r[0]/d*w,6,Math.max(2,(r[1]-r[0])/d*w),h-12)});
+  R().forEach((r,i)=>{g.fillStyle=i===sel?col.sel:r[2]?col.let:col.ral;g.fillRect(r[0]/d*w,6,Math.max(2,(r[1]-r[0])/d*w),h-12)});
   g.fillStyle=col.warn;W().doubtful.forEach(q=>g.fillRect(q.t/d*w-1,0,3,5));
   if(!drag)left=clamp(t-SPAN/2,0,Math.max(0,d-SPAN));
   g.strokeStyle=col.mut;g.strokeRect(left/d*w,1,SPAN/d*w,h-2);g.fillStyle=col.head;g.fillRect(t/d*w-1,0,2,h);
@@ -373,8 +379,8 @@ function draw(){requestAnimationFrame(draw);if(n<0||closed)return;const t=v.curr
   g.font="11px Consolas,monospace";g.fillStyle=col.mut;
   for(let s=Math.ceil(left/5)*5;s<=left+SPAN;s+=5){g.fillStyle=col.line;g.fillRect(X(s),0,1,h);g.fillStyle=col.mut;g.fillText(fmt(s).split(".")[0],X(s)+4,h-5)}
   R().forEach((r,i)=>{if(r[1]<left||r[0]>left+SPAN)return;const x=X(r[0]),b=X(r[1]);
-    g.fillStyle=i===sel?col.sel:col.ral;g.globalAlpha=.55;g.fillRect(x,14,b-x,h-34);g.globalAlpha=1;
-    g.fillRect(x,14,4,h-34);g.fillRect(b-4,14,4,h-34);g.fillStyle=col.head;g.fillText(i+1+"  "+(r[1]-r[0]).toFixed(1)+" s",x+9,28)});
+    g.fillStyle=i===sel?col.sel:r[2]?col.let:col.ral;g.globalAlpha=.55;g.fillRect(x,14,b-x,h-34);g.globalAlpha=1;
+    g.fillRect(x,14,4,h-34);g.fillRect(b-4,14,4,h-34);g.fillStyle=col.head;g.fillText(i+1+"  "+(r[1]-r[0]).toFixed(1)+" s"+(r[2]?"  Netzangabe":""),x+9,28)});
   g.strokeStyle=col.mut;g.beginPath();let on=false;
   for(const[s,p]of W().scores)if(s>=left-1&&s<=left+SPAN+1){const y=h-22-p*(h-40);on?g.lineTo(X(s),y):g.moveTo(X(s),y);on=true}g.stroke();
   g.fillStyle=col.head;g.fillRect(X(t)-1,0,2,h)}

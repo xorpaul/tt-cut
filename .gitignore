@@ -11,6 +11,6 @@ ttcut-*/
 *.truth.csv
 *.truth.csv.bak
 *.ttcut.review.json
-*.ttcut.proxy.mp4*
+*.ttcut.proxy*.mp4*
 training/
 detector.*-2*.json

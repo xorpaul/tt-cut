@@ -869,10 +869,11 @@ def review_path(video: Path) -> Path:
 
 
 def read_review(video: Path) -> dict | None:
-    """{"rallies": [[start, end], ...], "done": bool} or None."""
+    """{"rallies": [(start, end, let), ...], "done": bool} or None. let: a let
+    serve (Netzangabe), left out of the cut but a rally for learning."""
     try:
         d = json.loads(review_path(video).read_text(encoding="utf-8"))
-        return {"rallies": sorted((float(a), float(b)) for a, b in d["rallies"]), "done": bool(d["done"])}
+        return {"rallies": sorted((float(r[0]), float(r[1]), len(r) > 2 and bool(r[2])) for r in d["rallies"]), "done": bool(d["done"])}
     except FileNotFoundError:
         return None
     except (ValueError, KeyError, TypeError) as e:
@@ -967,20 +968,20 @@ def review(videos: list[Path], p: Params, zones: dict, training: Path, expected:
                       "doubtful": doubtful(rows, phases, th) if det else []})
 
     # Finding the keyframes reads the whole video file: samples are written in the background.
-    checked: dict[int, list[tuple[float, float]]] = {}
+    checked: dict[int, list[tuple]] = {}
     pool = ThreadPoolExecutor(max_workers=1)
 
-    def sample(i: int, rallies: list[tuple[float, float]]) -> None:
+    def sample(i: int, rallies: list[tuple]) -> None:
         if checked.get(i) != rallies:
             return                                       # corrected again in the meantime
         try:
-            out = write_sample(training, videos[i], rallies, zones)
+            out = write_sample(training, videos[i], [(s, e) for s, e, _ in rallies], zones)
             if i not in checked:
                 out.unlink(missing_ok=True)
         except Exception as e:  # noqa: BLE001 - the review itself is saved
             print(f"{videos[i].name}: training sample not written: {e}", file=sys.stderr)
 
-    def save(i: int, rallies: list[tuple[float, float]], done: bool) -> None:
+    def save(i: int, rallies: list[tuple[float, float, bool]], done: bool) -> None:
         v, labels = videos[i], videos[i].with_suffix(".truth.csv")
         write_atomic(review_path(v), json.dumps({"rallies": rallies, "done": done}))
         ours = labels.exists() and labels.read_text(encoding="utf-8", errors="replace").startswith(REVIEW_MARK)
@@ -989,7 +990,8 @@ def review(videos: list[Path], p: Params, zones: dict, training: Path, expected:
                 backup = labels.with_name(labels.name + ".bak")
                 if not backup.exists():
                     shutil.copy2(labels, backup)
-            write_atomic(labels, REVIEW_MARK + "\n" + "".join(f"{s:.2f},{e:.2f}\n" for s, e in rallies))
+            write_atomic(labels, REVIEW_MARK + "\n" + "".join(
+                f"{s:.2f},{e:.2f}{'  # Netzangabe' if let else ''}\n" for s, e, let in rallies))
             checked[i] = rallies
             pool.submit(sample, i, rallies)
         else:                                            # no longer checked: do not learn from it
@@ -1008,12 +1010,18 @@ def review(videos: list[Path], p: Params, zones: dict, training: Path, expected:
         pool.shutdown()
 
 
+IMPROVE_TOLERANCE = 0.5     # s, one keyframe step
+
+
 def improve(training: Path, detector: Path | None, zones: dict, out: Path, miss_weight: float = 2.0) -> bool:
     """Fit a detector on all training samples of this camera position. It is
     only written if it beats the current detector (or the rule) on videos
     neither of them was trained on: every video is scored by a model fitted
-    on the others, with the smoothing picked on the others too. Missing play
-    counts miss_weight times as much as pause kept."""
+    on the others, with the smoothing picked on the others too. The current
+    detector also competes with only its padding adjusted to the corrections.
+    Missing play counts miss_weight times as much as pause kept; deviations up
+    to IMPROVE_TOLERANCE do not count, because corrections start from the
+    current detector's proposal and small differences are left as they are."""
     import numpy as np
     old = load_detector(detector)
     zones = old["zones"] if old else zones
@@ -1046,7 +1054,18 @@ def improve(training: Path, detector: Path | None, zones: dict, out: Path, miss_
     def measure(d, active, p):
         rows = [{"t": r["t"], "active": int(a)} for r, a in zip(d["rows"], active)]
         ph = rally_phases(rows, p)
-        r = evaluate(d["truth"], build_segments(rows, d["keyframes"], d["duration"], p, ph))
+        segs = build_segments(rows, d["keyframes"], d["duration"], p, ph)
+        r = evaluate(d["truth"], segs)
+        core, wide = [], []
+        for s, e in d["truth"]:
+            t = min(IMPROVE_TOLERANCE, (e - s) / 2)
+            core.append((s + t, e - t))
+            s, e = s - IMPROVE_TOLERANCE, e + IMPROVE_TOLERANCE
+            if wide and s <= wide[-1][1]:
+                s, e = wide.pop()[0], e
+            wide.append((s, e))
+        r["rally_seconds_missing"] = sum(e - s - covered((s, e), segs) for s, e in core)
+        r["pause_seconds_kept"] = sum(e - s - covered((s, e), wide) for s, e in segs)
         r["cost"] = (miss_weight * r["rally_seconds_missing"] + r["pause_seconds_kept"]
                      + 5 * abs(len(ph) - len(d["truth"])))
         return r
@@ -1086,18 +1105,39 @@ def improve(training: Path, detector: Path | None, zones: dict, out: Path, miss_
         show(f"zur Einordnung, je Spiel ohne dieses Spiel gelernt ({len(matches)} Spiele)",
              total(held_out(lambda a, b: a["match"] == b["match"]).values()))
     res = held_out(lambda a, b: a is b)          # last: d["costs"] is used for the final choice
+    t_pad = p_pad = None
     if old:
         p_old = Params(**old["params"])
-        base = {id(d): measure(d, 1 / (1 + np.exp(-feature_matrix(d["rows"], old["features"])
-                                                  @ np.array(old["weights"]))) > old["threshold"], p_old) for d in new}
+        pads = [replace(p_old, pre=pre, post=post) for pre in (0, 0.5, 1) for post in (0, 0.5, 1, 1.5, 2)]
+        base = {}
+        for d in data:
+            s = 1 / (1 + np.exp(-feature_matrix(d["rows"], old["features"]) @ np.array(old["weights"])))
+            base[id(d)] = measure(d, s > old["threshold"], p_old)
+            d["pads"] = [measure(d, s > old["threshold"], p) for p in pads]
+
+        def best_pad(ds):
+            return min(range(len(pads)), key=lambda k: sum(d["pads"][k]["cost"] for d in ds))
+        t_pad = total(d["pads"][best_pad([o for o in data if o is not d])] for d in new)
+        p_pad = pads[best_pad(data)]
     else:
         base = {id(d): measure(d, d["rule"], Params()) for d in new}
-    t_old, t_new = total(base.values()), total(res[id(d)] for d in new)
-    print("Vergleich auf den neuen Videos, jedes von einem Modell bewertet, das es nicht kennt:")
+    t_old, t_new = total(base[id(d)] for d in new), total(res[id(d)] for d in new)
+    print("Vergleich auf den neuen Videos, jedes von einem Modell bewertet, das es nicht kennt "
+          f"(Abweichungen bis {IMPROVE_TOLERANCE} s zählen nicht):")
     show("bisher" if old else "Regel", t_old)
+    if t_pad:
+        show("bisher mit angepasstem Vor-/Nachlauf", t_pad)
     show("neu   ", t_new)
-    better = t_new["cost"] < t_old["cost"]
-    if better:
+    padding = bool(t_pad and t_pad["cost"] < t_old["cost"] and t_pad["cost"] <= t_new["cost"])
+    better = padding or t_new["cost"] < t_old["cost"]
+    if padding:
+        # trained_on stays: the weights have not seen the new videos
+        write_atomic(out, json.dumps({
+            **old, "params": {**old["params"], "pre": p_pad.pre, "post": p_pad.post},
+            "compared": {"old": t_old, "padding": t_pad, "new": t_new},
+            "created": datetime.now().isoformat(timespec="seconds")}, indent=1, ensure_ascii=False))
+        print(f"Das bisherige Modell mit {p_pad.pre} s Vorlauf und {p_pad.post} s Nachlauf ist besser: {out}")
+    elif better:
         th, p = grid[min(range(len(grid)), key=lambda k: sum(d["costs"][k]["cost"] for d in data))]
         write_atomic(out, json.dumps({
             "kind": "ttcut-pose-logreg", "version": 1, "features": names,
@@ -1110,7 +1150,7 @@ def improve(training: Path, detector: Path | None, zones: dict, out: Path, miss_
         print(f"Das neue Modell ist besser: {out}")
     else:
         print("Das neue Modell ist nicht besser, das bisherige bleibt.")
-    REP.event("improve", better=better, old=t_old, new=t_new, detector=str(out) if better else None)
+    REP.event("improve", better=better, padding=padding, old=t_old, adjusted=t_pad, new=t_new, detector=str(out) if better else None)
     return better
 
 
@@ -1994,9 +2034,12 @@ def cut_or_run(args, default_csv) -> None:
         if not csv_path.exists():
             sys.exit(f"{csv_path} missing, run 'analyze' first")
         rev = read_review(v) if args.reviewed else None
+        kept = [(s, e) for s, e, let in rev["rallies"] if not let] if rev else None
         if rev:
-            print(f"{v.name}: {len(rev['rallies'])} rallies from the review", file=sys.stderr)
-        vplans = plan_video(v, csv_path, p, one_set_per_video, rev["rallies"] if rev else None)
+            lets = len(rev["rallies"]) - len(kept)
+            print(f"{v.name}: {len(kept)} rallies from the review" + (f", {lets} let(s) left out" if lets else ""),
+                  file=sys.stderr)
+        vplans = plan_video(v, csv_path, p, one_set_per_video, kept)
         if k == len(args.videos) and vplans and not args.trim_end:
             # after the last rally everything stays in, e.g. the handshake
             segs = vplans[-1].segments

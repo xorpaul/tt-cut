@@ -164,13 +164,14 @@ Bei Kamerapositionen, in denen die Beine des hinteren Spielers verdeckt sind, ka
 
 ### Schnitt prüfen und Modell verbessern
 
-„Schnitt prüfen…“ in der GUI (oder `ttcut.py review`) öffnet das Originalvideo im Browser, mit den erkannten Ballwechseln auf einer Zeitleiste. Alles läuft lokal auf dem eigenen Rechner. Beim ersten Mal entsteht pro Video eine kleine Kopie (`<video>.ttcut.proxy.mp4`), die danach gelöscht werden darf.
+„Schnitt prüfen…“ in der GUI (oder `ttcut.py review`) öffnet das Originalvideo im Browser, mit den erkannten Ballwechseln auf einer Zeitleiste. Alles läuft lokal auf dem eigenen Rechner. Beim ersten Mal entsteht pro Video eine kleinere Kopie in 1080p mit bis zu 60 Bildern/s (`<video>.ttcut.proxy1080.mp4`, rund 20 MB pro Minute), die danach gelöscht werden darf.
 
-- `N`/`P` springt zum nächsten/vorigen Schnitt, `A` setzt den Anfang, `E` das Ende („geht bis hier“), `I` fügt einen fehlenden Ballwechsel ein, `Entf` löscht, `Strg+Z` macht rückgängig. Kanten lassen sich auch mit der Maus ziehen.
+- `N`/`P` springt zum nächsten/vorigen Schnitt, `A` setzt den Anfang, `E` das Ende („geht bis hier“), `I` fügt einen fehlenden Ballwechsel ein, `T` teilt einen Block (am Ende des ersten Ballwechsels `T`, am Anfang des zweiten `A`), `L` markiert eine Netzangabe, `Entf` löscht, `Strg+Z` macht rückgängig. Kanten lassen sich auch mit der Maus ziehen.
 - Jede Änderung wird sofort in `<video>.ttcut.review.json` gespeichert. „Fertig, Video schneiden“ schneidet genau diese Ballwechsel (auf Keyframes nach außen gerundet, höchstens 0,5 s mehr).
+- Netzangaben fehlen im Schnitt und zählen nicht als Punkt, gelten beim Lernen aber als Ballwechsel, weil die Spieler dabei genauso stehen. Deshalb mit `L` markieren statt löschen.
 - „Video ist geprüft“ nur ankreuzen, wenn das ganze Video durchgesehen ist: Dann wird es zum Lernen benutzt (`training/`, nur Körperpunkte und Zeiten, keine Bilder).
 
-„Modell verbessern“ (oder `ttcut.py improve`) lernt aus allen geprüften Videos mit denselben Zonen. Fehlende Spielzeit zählt dabei doppelt so viel wie behaltene Pause. Verglichen wird auf den neuen Videos, jedes von einem Modell bewertet, das es nicht kennt; nur ein besseres Modell wird gespeichert (`detector.<name>-<Datum>.json`) und eingestellt.
+„Modell verbessern“ (oder `ttcut.py improve`) lernt aus allen geprüften Videos mit denselben Zonen. Fehlende Spielzeit zählt dabei doppelt so viel wie behaltene Pause. Verglichen wird auf den neuen Videos, jedes von einem Modell bewertet, das es nicht kennt; Abweichungen bis 0,5 s zählen nicht. Zusätzlich tritt das bisherige Modell mit angepasstem Vor- und Nachlauf an, falls die Ballwechsel richtig erkannt, aber zu früh abgeschnitten werden. Nur eine bessere Fassung wird gespeichert (`detector.<name>-<Datum>.json`) und eingestellt.
 
 ```bash
 .venv/bin/python ttcut.py review MVI_1158.MP4 MVI_1159.MP4 --detector detector.seitlich.json

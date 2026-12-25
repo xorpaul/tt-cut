@@ -1060,10 +1060,11 @@ def main() -> None:
             if out.is_file():
                 v["detector"].set(str(out))
                 save_settings(current())
-                messagebox.showinfo("Modell verbessern", f"Das neue Modell ist besser und jetzt eingestellt:\n{out.name}")
+                messagebox.showinfo("Modell verbessern", "Verbessert und jetzt eingestellt:\n"
+                                    f"{out.name}\n\nWas sich geändert hat, steht im Textfeld rechts im Fenster.")
             else:
                 messagebox.showinfo("Modell verbessern", "Das neue Modell ist nicht besser, das bisherige bleibt "
-                                                         "eingestellt. Einzelheiten stehen im Log.")
+                                                         "eingestellt. Der Vergleich steht im Textfeld rechts im Fenster.")
         launch([cmd], ProgressModel(False, True), done)
 
     def learn_from_edit():
