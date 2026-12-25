@@ -162,6 +162,22 @@ Sind es genauso viele Videos wie Satzergebnisse, gilt jedes Video als ein Satz; 
 
 Bei Kamerapositionen, in denen die Beine des hinteren Spielers verdeckt sind, kann die Regel auch mit `"ready_sides": "any"` in der Zonendatei arbeiten: dann reicht ein Spieler in Bereitschaftsstellung.
 
+### Schnitt prüfen und Modell verbessern
+
+„Schnitt prüfen…“ in der GUI (oder `ttcut.py review`) öffnet das Originalvideo im Browser, mit den erkannten Ballwechseln auf einer Zeitleiste. Alles läuft lokal auf dem eigenen Rechner. Beim ersten Mal entsteht pro Video eine kleine Kopie (`<video>.ttcut.proxy.mp4`), die danach gelöscht werden darf.
+
+- `N`/`P` springt zum nächsten/vorigen Schnitt, `A` setzt den Anfang, `E` das Ende („geht bis hier“), `I` fügt einen fehlenden Ballwechsel ein, `Entf` löscht, `Strg+Z` macht rückgängig. Kanten lassen sich auch mit der Maus ziehen.
+- Jede Änderung wird sofort in `<video>.ttcut.review.json` gespeichert. „Fertig, Video schneiden“ schneidet genau diese Ballwechsel (auf Keyframes nach außen gerundet, höchstens 0,5 s mehr).
+- „Video ist geprüft“ nur ankreuzen, wenn das ganze Video durchgesehen ist: Dann wird es zum Lernen benutzt (`training/`, nur Körperpunkte und Zeiten, keine Bilder).
+
+„Modell verbessern“ (oder `ttcut.py improve`) lernt aus allen geprüften Videos mit denselben Zonen. Fehlende Spielzeit zählt dabei doppelt so viel wie behaltene Pause. Verglichen wird auf den neuen Videos, jedes von einem Modell bewertet, das es nicht kennt; nur ein besseres Modell wird gespeichert (`detector.<name>-<Datum>.json`) und eingestellt.
+
+```bash
+.venv/bin/python ttcut.py review MVI_1158.MP4 MVI_1159.MP4 --detector detector.seitlich.json
+.venv/bin/python ttcut.py run MVI_1158.MP4 MVI_1159.MP4 -o schnitt.mp4 --detector detector.seitlich.json --reviewed
+.venv/bin/python ttcut.py improve --detector detector.seitlich.json -o detector.neu.json
+```
+
 ### Handschlag am Spielende
 
 `run` und `cut` behalten im letzten Video alles nach dem letzten Ballwechsel bis zum Ende der Aufnahme, damit der Handschlag drauf ist. Abschalten mit `--trim-end` oder in der GUI unter „Erweitert“.

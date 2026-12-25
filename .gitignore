@@ -9,3 +9,8 @@ ttcut-*/
 *.match.json
 *.ttcut.poses.json
 *.truth.csv
+*.truth.csv.bak
+*.ttcut.review.json
+*.ttcut.proxy.mp4*
+training/
+detector.*-2*.json

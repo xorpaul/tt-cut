@@ -11,6 +11,8 @@ Pipeline (see projektkonzept_tischtennis_auto_cut.md):
   eval      compare the detected rallies with hand-made labels
   from-edit labels for eval from a video you cut by hand
   learn     train a detector for a camera position from labelled videos
+  review    correct the detected rallies in the browser
+  improve   train a better detector from all checked videos
   run       analyze + segments + cut for one or more input files
 """
 from __future__ import annotations
@@ -21,6 +23,7 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -28,8 +31,10 @@ import tempfile
 import threading
 import time
 import traceback
-from dataclasses import dataclass, asdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, asdict, replace
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 # COCO keypoint indices used by YOLO pose models
@@ -832,19 +837,281 @@ class Clip:
     out_end: float
 
 
-def plan_video(video: Path, csv_path: Path, p: Params, single_set: bool = False) -> list[SetPlan]:
+def plan_video(video: Path, csv_path: Path, p: Params, single_set: bool = False,
+               reviewed: list[tuple[float, float]] | None = None) -> list[SetPlan]:
     """The sets of one video. single_set: the whole video is one set (long
     pauses inside, e.g. the change of ends at 5 points in the deciding set,
-    do not split it)."""
+    do not split it). reviewed: rallies corrected by hand, cut as they are
+    (only snapped outwards to keyframes)."""
     _, _, dur = probe_video(video)
-    rows = read_csv(csv_path, load_detector(p.detector))
-    rallies = rally_phases(rows, p)
+    if reviewed is not None:
+        rows, rallies, p = [], reviewed, replace(p, pre=0.0, post=0.0)
+    else:
+        rows = read_csv(csv_path, load_detector(p.detector))
+        rallies = rally_phases(rows, p)
     segs = build_segments(rows, keyframe_times(video), dur, p, rallies)
     plans = []
     for st in ([segs] if single_set and segs else split_sets(segs, p.set_gap)):
         inside = [r for r in rallies if st[0][0] <= r[0] < st[-1][1]]
         plans.append(SetPlan(video, st, inside))
     return plans
+
+
+# --------------------------------------------------------------------------
+# review by hand ("Schnitt pruefen"), training samples, improving the detector
+# --------------------------------------------------------------------------
+
+REVIEW_MARK = "# aus 'Schnitt pruefen'"
+
+
+def review_path(video: Path) -> Path:
+    return video.with_suffix(".ttcut.review.json")
+
+
+def read_review(video: Path) -> dict | None:
+    """{"rallies": [[start, end], ...], "done": bool} or None."""
+    try:
+        d = json.loads(review_path(video).read_text(encoding="utf-8"))
+        return {"rallies": sorted((float(a), float(b)) for a, b in d["rallies"]), "done": bool(d["done"])}
+    except FileNotFoundError:
+        return None
+    except (ValueError, KeyError, TypeError) as e:
+        sys.exit(f"{review_path(video)} is damaged ({e}); delete it to start the review again")
+
+
+def write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def padded_phases(phases: list[tuple[float, float]], p: Params, dur: float) -> list[tuple[float, float]]:
+    """Rallies with padding as they are cut, but kept apart where the padding overlaps."""
+    out = []
+    for i, (s, e) in enumerate(phases):
+        s = max(0.0, s - p.pre, out[-1][1] if out else 0.0)
+        e = min(dur, e + p.post)
+        if i + 1 < len(phases):
+            e = min(e, max(phases[i][1], phases[i + 1][0] - p.pre))
+        out.append((round(s, 2), round(e, 2)))
+    return out
+
+
+def doubtful(rows: list[dict], phases: list[tuple[float, float]], threshold: float) -> list[dict]:
+    """Places worth a look: short or weak rallies, and pauses in which the
+    detector was close to seeing a rally."""
+    out = []
+    for s, e in phases:
+        sc = [r["score"] for r in rows if s <= r["t"] <= e]
+        if e - s < 2.5 or (sc and sum(sc) / len(sc) < threshold + 0.1):
+            out.append({"t": s, "why": "unsicherer Ballwechsel"})
+    run: list[dict] = []
+    for r in [*rows, {"t": float("inf"), "score": 0.0}]:
+        if r["score"] > threshold - 0.2 and not any(s - 1 <= r["t"] <= e + 1 for s, e in phases):
+            run.append(r)
+        else:
+            if len(run) >= 3:
+                out.append({"t": run[0]["t"], "why": "vielleicht fehlt hier ein Ballwechsel"})
+            run = []
+    return sorted(out, key=lambda d: d["t"])
+
+
+def sample_path(folder: Path, video: Path) -> Path:
+    safe = re.sub(r"[^\w.-]+", "_", f"{video.resolve().parent.name}_{video.stem}")
+    return folder / f"{safe}.json"
+
+
+@lru_cache(maxsize=None)
+def _keyframes_cached(video: Path) -> list[float]:
+    return keyframe_times(video)
+
+
+def write_sample(folder: Path, video: Path, truth: list[tuple[float, float]], zones: dict,
+                 match: str | None = None) -> Path:
+    """Everything learning needs from one corrected video (poses, not
+    pictures), so it still works when the video is moved or deleted."""
+    csv_path = video.with_suffix(".ttcut.csv")
+    folder.mkdir(parents=True, exist_ok=True)
+    out = sample_path(folder, video) if match is None else folder / f"{match}_{video.stem}.json"
+    write_atomic(out, json.dumps({
+        "kind": "ttcut-sample", "version": 1, "video": video.name,
+        "match": match or video.resolve().parent.name, "zones": zones, "truth": truth,
+        "keyframes": _keyframes_cached(video), "duration": probe_video(video)[2],
+        "rule": [r["active"] for r in read_csv(csv_path)],
+        "frames": json.loads(poses_path(csv_path).read_text())["frames"]}, separators=(",", ":"), ensure_ascii=False))
+    return out
+
+
+def review(videos: list[Path], p: Params, zones: dict, training: Path, expected: list[tuple[int, int]],
+           hwaccel: str, open_browser: bool = True, port: int = 0) -> str:
+    """Correct the detected rallies in the browser. Every change is stored in
+    <video>.ttcut.review.json; videos marked as checked also get labels
+    (<video>.truth.csv) and a training sample. Returns 'cut' or 'close'."""
+    from review import serve
+    det = load_detector(p.detector)
+    points = [a + b for a, b in expected] if len(expected) == len(videos) else [None] * len(videos)
+    items = []
+    for v, pts in zip(videos, points):
+        rows = read_csv(need_csv(v, None), det)
+        th = det["threshold"] if det else 0.5
+        for r in rows:
+            r.setdefault("score", float(r["active"]))
+        dur = probe_video(v)[2]
+        phases = rally_phases(rows, p)
+        found = padded_phases(phases, p, dur)
+        old, labels = read_review(v), v.with_suffix(".truth.csv")
+        rallies = old["rallies"] if old else read_labels(labels) if labels.exists() else found
+        items.append({"path": v, "name": v.name, "duration": dur, "detected": found, "rallies": rallies,
+                      "done": bool(old and old["done"]), "points": pts, "threshold": th,
+                      "scores": [[round(r["t"], 2), round(r["score"], 3)] for r in rows],
+                      "doubtful": doubtful(rows, phases, th) if det else []})
+
+    # Finding the keyframes reads the whole video file: samples are written in the background.
+    checked: dict[int, list[tuple[float, float]]] = {}
+    pool = ThreadPoolExecutor(max_workers=1)
+
+    def sample(i: int, rallies: list[tuple[float, float]]) -> None:
+        if checked.get(i) != rallies:
+            return                                       # corrected again in the meantime
+        try:
+            out = write_sample(training, videos[i], rallies, zones)
+            if i not in checked:
+                out.unlink(missing_ok=True)
+        except Exception as e:  # noqa: BLE001 - the review itself is saved
+            print(f"{videos[i].name}: training sample not written: {e}", file=sys.stderr)
+
+    def save(i: int, rallies: list[tuple[float, float]], done: bool) -> None:
+        v, labels = videos[i], videos[i].with_suffix(".truth.csv")
+        write_atomic(review_path(v), json.dumps({"rallies": rallies, "done": done}))
+        ours = labels.exists() and labels.read_text(encoding="utf-8", errors="replace").startswith(REVIEW_MARK)
+        if done:
+            if labels.exists() and not ours:             # e.g. from a hand-made edit: keep a copy
+                backup = labels.with_name(labels.name + ".bak")
+                if not backup.exists():
+                    shutil.copy2(labels, backup)
+            write_atomic(labels, REVIEW_MARK + "\n" + "".join(f"{s:.2f},{e:.2f}\n" for s, e in rallies))
+            checked[i] = rallies
+            pool.submit(sample, i, rallies)
+        else:                                            # no longer checked: do not learn from it
+            checked.pop(i, None)
+            if ours:
+                backup = labels.with_name(labels.name + ".bak")
+                if backup.exists():
+                    os.replace(backup, labels)
+                else:
+                    labels.unlink()
+            sample_path(training, v).unlink(missing_ok=True)
+
+    try:
+        return serve(items, save, hwaccel_args(hwaccel), open_browser, port)
+    finally:
+        pool.shutdown()
+
+
+def improve(training: Path, detector: Path | None, zones: dict, out: Path, miss_weight: float = 2.0) -> bool:
+    """Fit a detector on all training samples of this camera position. It is
+    only written if it beats the current detector (or the rule) on videos
+    neither of them was trained on: every video is scored by a model fitted
+    on the others, with the smoothing picked on the others too. Missing play
+    counts miss_weight times as much as pause kept."""
+    import numpy as np
+    old = load_detector(detector)
+    zones = old["zones"] if old else zones
+    data = []
+    # the shipped basis samples first: an own sample of the same video replaces them below
+    for f in sorted(training.glob("*.json"), key=lambda f: (not f.name.startswith("basis_"), f.name)):
+        d = json.loads(f.read_text(encoding="utf-8"))
+        if d.get("kind") != "ttcut-sample" or not d["truth"]:
+            continue
+        if d["zones"]["sides"] != zones["sides"]:
+            print(f"  {f.name}: other zones (camera position), not used")
+            continue
+        data = [o for o in data if (o["video"], o["duration"]) != (d["video"], d["duration"])] + [d]
+    if len(data) < 2:
+        sys.exit(f"{len(data)} geprüfte(s) Video(s) mit diesen Zonen in {training}: zum Verbessern sind mindestens 2 nötig")
+    new = [d for d in data if not old or d["video"] not in old["trained_on"]]
+    if not new:
+        sys.exit("Keine neuen geprüften Videos: das Modell kennt schon alle. Erst weitere Videos prüfen.")
+
+    names = [f"{side}_{f}" for side in zones["sides"] for f in POSE_FEATURES]
+    for d in data:
+        d["rows"] = pose_rows(d["frames"], zones)
+        d["x"] = feature_matrix(d["rows"], names)
+        d["truth"] = [tuple(iv) for iv in d["truth"]]
+        d["y"] = np.array([any(s <= r["t"] <= e for s, e in d["truth"]) for r in d["rows"]], float)
+
+    def fit(ds):
+        return fit_logreg(np.vstack([d["x"] for d in ds]), np.concatenate([d["y"] for d in ds]))
+
+    def measure(d, active, p):
+        rows = [{"t": r["t"], "active": int(a)} for r, a in zip(d["rows"], active)]
+        ph = rally_phases(rows, p)
+        r = evaluate(d["truth"], build_segments(rows, d["keyframes"], d["duration"], p, ph))
+        r["cost"] = (miss_weight * r["rally_seconds_missing"] + r["pause_seconds_kept"]
+                     + 5 * abs(len(ph) - len(d["truth"])))
+        return r
+
+    grid = [(th, Params(max_gap=g, min_len=ml, pre=pre, post=post)) for th in (0.3, 0.4, 0.5, 0.6, 0.7)
+            for g in (1.0, 1.5, 2.0, 2.5) for ml in (1.0, 1.5, 2.0, 3.0)
+            for pre, post in ((0, 0), (0.5, 0.5), (0, 1), (0.5, 1), (1, 1), (0.5, 1.5), (0.5, 2))]
+
+    def held_out(same_group):
+        """Per video the result of a model that saw no video of its group."""
+        for d in data:
+            rest = [o for o in data if not same_group(o, d)]
+            s = 1 / (1 + np.exp(-d["x"] @ fit(rest)))
+            d["costs"] = [measure(d, s > th, p) for th, p in grid]
+        res = {}
+        for d in data:
+            rest = [o for o in data if not same_group(o, d)]
+            k = min(range(len(grid)), key=lambda k: sum(o["costs"][k]["cost"] for o in rest))
+            res[id(d)] = d["costs"][k]
+        return res
+
+    def total(rs):
+        rs = list(rs)
+        return {"cost": sum(r["cost"] for r in rs), "rallies": sum(r["rallies"] for r in rs),
+                "found": sum(r["found"] for r in rs), "missing_s": round(sum(r["rally_seconds_missing"] for r in rs), 1),
+                "rally_s": round(sum(r["rally_seconds"] for r in rs), 1),
+                "pause_kept_s": round(sum(r["pause_seconds_kept"] for r in rs), 1)}
+
+    def show(label, t):
+        print(f"  {label}: {t['found']}/{t['rallies']} Ballwechsel gefunden, {t['missing_s']} von {t['rally_s']} s "
+              f"Spielzeit fehlen, {t['pause_kept_s']} s Pause zu viel")
+
+    print(f"{len(data)} geprüfte Videos, {sum(len(d['truth']) for d in data)} Ballwechsel, davon neu: "
+          + ", ".join(d["video"] for d in new))
+    matches = {d["match"] for d in data}
+    if len(matches) > 1:
+        show(f"zur Einordnung, je Spiel ohne dieses Spiel gelernt ({len(matches)} Spiele)",
+             total(held_out(lambda a, b: a["match"] == b["match"]).values()))
+    res = held_out(lambda a, b: a is b)          # last: d["costs"] is used for the final choice
+    if old:
+        p_old = Params(**old["params"])
+        base = {id(d): measure(d, 1 / (1 + np.exp(-feature_matrix(d["rows"], old["features"])
+                                                  @ np.array(old["weights"]))) > old["threshold"], p_old) for d in new}
+    else:
+        base = {id(d): measure(d, d["rule"], Params()) for d in new}
+    t_old, t_new = total(base.values()), total(res[id(d)] for d in new)
+    print("Vergleich auf den neuen Videos, jedes von einem Modell bewertet, das es nicht kennt:")
+    show("bisher" if old else "Regel", t_old)
+    show("neu   ", t_new)
+    better = t_new["cost"] < t_old["cost"]
+    if better:
+        th, p = grid[min(range(len(grid)), key=lambda k: sum(d["costs"][k]["cost"] for d in data))]
+        write_atomic(out, json.dumps({
+            "kind": "ttcut-pose-logreg", "version": 1, "features": names,
+            "weights": [round(float(v), 5) for v in fit(data)], "threshold": th,
+            "params": {"max_gap": p.max_gap, "min_len": p.min_len, "pre": p.pre, "post": p.post},
+            "zones": zones, "trained_on": sorted({d["video"] for d in data} | set(old["trained_on"] if old else [])),
+            "labelled_rallies": sum(len(d["truth"]) for d in data),
+            "cross_validation": total(res.values()), "compared": {"old": t_old, "new": t_new},
+            "created": datetime.now().isoformat(timespec="seconds")}, indent=1, ensure_ascii=False))
+        print(f"Das neue Modell ist besser: {out}")
+    else:
+        print("Das neue Modell ist nicht besser, das bisherige bleibt.")
+    REP.event("improve", better=better, old=t_old, new=t_new, detector=str(out) if better else None)
+    return better
 
 
 def encoder_args(encoder: str) -> list[str]:
@@ -1338,6 +1605,8 @@ def add_hw(ap: argparse.ArgumentParser) -> None:
 
 
 def add_scoreboard(ap: argparse.ArgumentParser) -> None:
+    ap.add_argument("--reviewed", action="store_true",
+                    help="cut the rallies corrected with 'review' where a video has them")
     ap.add_argument("--trim-end", action="store_true",
                     help="cut after the last rally of the last video too (default: keep everything to the end "
                          "of that video, e.g. the handshake)")
@@ -1546,6 +1815,26 @@ def main() -> None:
     ln.add_argument("--expect", help="set scores, one per video in the order given, e.g. '11:8,11:8,5:11': "
                                      "videos without labels count with their number of points")
 
+    rv = sub.add_parser("review", help="correct the detected rallies in the browser")
+    rv.add_argument("videos", type=Path, nargs="+", help="analysed videos")
+    rv.add_argument("--zones", type=Path, default=Path("zones.json"))
+    rv.add_argument("--training", type=Path, default=Path(__file__).resolve().parent / "training",
+                    help="folder for the training samples of checked videos")
+    rv.add_argument("--expect", help="set scores, one per video, to compare the number of rallies")
+    rv.add_argument("--hwaccel", default="none", help="ffmpeg hardware decoding for the small copies")
+    rv.add_argument("--no-browser", action="store_true", help="only print the address")
+    rv.add_argument("--port", type=int, default=0)
+    rv.add_argument("--events", action="store_true")
+    add_params(rv)
+
+    im = sub.add_parser("improve", help="train a better detector from all checked videos")
+    im.add_argument("--training", type=Path, default=Path(__file__).resolve().parent / "training")
+    im.add_argument("--detector", type=Path, help="current detector: gives the zones and must be beaten")
+    im.add_argument("--zones", type=Path, default=Path("zones.json"), help="without --detector; the rule must be beaten")
+    im.add_argument("-o", "--out", type=Path, required=True)
+    im.add_argument("--miss-weight", type=float, default=2.0, help="cost of missing play relative to pause kept")
+    im.add_argument("--events", action="store_true")
+
     r = sub.add_parser("run", help="analyze + cut in one go")
     r.add_argument("videos", type=Path, nargs="+")
     r.add_argument("-o", "--output", type=Path, required=True)
@@ -1614,6 +1903,19 @@ def main() -> None:
     elif args.cmd == "learn":
         learn(args.videos, load_zones(args.zones), args.out, args.set_gap,
               parse_set_scores(args.expect) if args.expect else None)
+    elif args.cmd == "review":
+        REP.open(None, args.events)
+        det = load_detector(args.detector)
+        action = review(args.videos, params_from(args), det["zones"] if det else load_zones(args.zones), args.training,
+                        parse_set_scores(args.expect) if args.expect else [], args.hwaccel, not args.no_browser,
+                        args.port)
+        REP.event("review", action=action)
+        REP.close()
+    elif args.cmd == "improve":
+        REP.open(None, args.events)
+        improve(args.training, args.detector, {} if args.detector else load_zones(args.zones), args.out,
+                args.miss_weight)
+        REP.close()
     elif args.cmd == "preview":
         zones = load_detector(args.detector)["zones"] if args.detector else load_zones(args.zones)
         preview(args.video, zones, args.at, args.out, args.model)
@@ -1691,7 +1993,10 @@ def cut_or_run(args, default_csv) -> None:
                     prog, None if p.detector else live, set_no - 1, k, todo[v])
         if not csv_path.exists():
             sys.exit(f"{csv_path} missing, run 'analyze' first")
-        vplans = plan_video(v, csv_path, p, one_set_per_video)
+        rev = read_review(v) if args.reviewed else None
+        if rev:
+            print(f"{v.name}: {len(rev['rallies'])} rallies from the review", file=sys.stderr)
+        vplans = plan_video(v, csv_path, p, one_set_per_video, rev["rallies"] if rev else None)
         if k == len(args.videos) and vplans and not args.trim_end:
             # after the last rally everything stays in, e.g. the handshake
             segs = vplans[-1].segments

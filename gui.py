@@ -83,6 +83,7 @@ DEFAULTS = {
     "keep_clips": False,
     "detector_padding": False,
     "keep_end": True,
+    "use_review": True,
     "dark_mode": False,
     "ffmpeg_dir": "",
     "league_url": DEFAULT_LEAGUE_URL,
@@ -329,6 +330,8 @@ def build_command(cfg: dict, match_file: Path | None, dry_run: bool = False) -> 
                  "--scoreboard-pos", cfg["scoreboard_pos"], "--scoreboard-width", cfg["scoreboard_width"]]
     if not cfg.get("keep_end", True):
         args.append("--trim-end")
+    if cfg.get("use_review", True):
+        args.append("--reviewed")
     if cfg["reanalyze"]:
         args.append("--reanalyze")
     if cfg["keep_clips"]:
@@ -352,6 +355,35 @@ def learn_commands(cfg: dict, edit: str, out: Path) -> list[list[str]]:
             [*tt, "run", *cfg["videos"], "-o", cfg["output"], "--zones", cfg["zones"], *hw, "--dry-run",
              "--no-debug-log", "--events"],
             learn]
+
+
+def review_commands(cfg: dict) -> list[list[str]]:
+    """Analyse what is not analysed yet, then correct the rallies in the browser."""
+    first = build_command({**cfg, "scoreboard": False, "reanalyze": False, "use_review": False}, None, True)
+    cmd = [sys.executable, "-u", str(APP_DIR / "ttcut.py"), "review", *cfg["videos"], "--zones", cfg["zones"],
+           "--hwaccel", cfg["hwaccel"], "--set-gap", cfg["set_gap"], "--events"]
+    if cfg.get("detector"):
+        cmd += ["--detector", cfg["detector"]]
+    if not cfg.get("detector") or cfg.get("detector_padding"):
+        cmd += ["--pre", cfg["pre"], "--post", cfg["post"]]
+    if not cfg.get("detector"):
+        cmd += ["--max-gap", cfg["max_gap"], "--min-len", cfg["min_len"]]
+    scores = match_dict(cfg)["set_scores"]
+    if scores:
+        cmd += ["--expect", ",".join(scores)]
+    return [[*first, "--no-debug-log"], cmd]
+
+
+def improve_command(cfg: dict, now: str | None = None) -> tuple[list[str], Path]:
+    """Train on all checked videos; the new detector gets a dated name next to ttcut."""
+    base = cfg.get("detector") or cfg["zones"]
+    stem = re.sub(r"-\d{8}-\d{4}$", "", Path(base).stem)
+    if not cfg.get("detector"):
+        stem = re.sub(r"^zones", "detector", stem)
+    out = APP_DIR / f"{stem}-{now or time.strftime('%Y%m%d-%H%M')}.json"
+    cmd = [sys.executable, "-u", str(APP_DIR / "ttcut.py"), "improve", "-o", str(out), "--events"]
+    cmd += ["--detector", cfg["detector"]] if cfg.get("detector") else ["--zones", cfg["zones"]]
+    return cmd, out
 
 
 EVENT_PREFIX = "@TTCUT "
@@ -807,6 +839,10 @@ def main() -> None:
         row=6, column=1, columnspan=2, sticky="w", padx=4)
     ttk.Checkbutton(fa, text="Nach dem letzten Ballwechsel alles behalten (Handschlag)", variable=v["keep_end"]).grid(
         row=6, column=3, columnspan=3, sticky="w", padx=4)
+    ttk.Checkbutton(fa, text="Korrekturen aus „Schnitt prüfen“ verwenden", variable=v["use_review"]).grid(
+        row=7, column=1, columnspan=2, sticky="w", padx=4)
+    ttk.Button(fa, text="Modell verbessern", command=lambda: improve_model()).grid(
+        row=7, column=3, columnspan=2, sticky="w", padx=4)
     fa.columnconfigure(4, weight=1)
 
     # actions
@@ -816,6 +852,8 @@ def main() -> None:
     run_btn.pack(side="left")
     check_btn = ttk.Button(fb, text="Nur prüfen", command=lambda: start(True))
     check_btn.pack(side="left", padx=6)
+    review_btn = ttk.Button(fb, text="Schnitt prüfen…", command=lambda: review_cut())
+    review_btn.pack(side="left", padx=(0, 6))
     stop_btn = ttk.Button(fb, text="Abbrechen", command=lambda: stop(), state="disabled")
     stop_btn.pack(side="left")
     ttk.Button(fb, text="Ausgabeordner öffnen", command=lambda: open_folder()).pack(side="right")
@@ -918,6 +956,7 @@ def main() -> None:
     def set_running(on: bool):
         run_btn.configure(state="disabled" if on else "normal")
         check_btn.configure(state="disabled" if on else "normal")
+        review_btn.configure(state="disabled" if on else "normal")
         stop_btn.configure(state="normal" if on else "disabled")
 
     def start(dry_run: bool):
@@ -991,6 +1030,42 @@ def main() -> None:
             q.put(("done", rc))
         threading.Thread(target=reader, daemon=True).start()
 
+    def review_cut():
+        c = current()
+        errs = validate(c)
+        if errs:
+            messagebox.showerror("Eingaben prüfen", "\n".join(errs))
+            return
+        save_settings(c)
+        state["review"] = None
+        log("Schnitt prüfen: die Seite öffnet sich im Browser, sobald alle Videos analysiert sind.")
+
+        def done():
+            if state["review"] == "cut":
+                v["use_review"].set(True)
+                v["reanalyze"].set(False)
+                root.after(200, lambda: start(False))
+        launch(review_commands(c), ProgressModel(False, True), done)
+
+    def improve_model():
+        if state["proc"]:
+            return
+        c = current()
+        if c["detector"] and not Path(c["detector"]).is_file():
+            messagebox.showerror("Modell verbessern", f"Erkennungsmodell nicht gefunden: {c['detector']}")
+            return
+        cmd, out = improve_command(c)
+
+        def done():
+            if out.is_file():
+                v["detector"].set(str(out))
+                save_settings(current())
+                messagebox.showinfo("Modell verbessern", f"Das neue Modell ist besser und jetzt eingestellt:\n{out.name}")
+            else:
+                messagebox.showinfo("Modell verbessern", "Das neue Modell ist nicht besser, das bisherige bleibt "
+                                                         "eingestellt. Einzelheiten stehen im Log.")
+        launch([cmd], ProgressModel(False, True), done)
+
     def learn_from_edit():
         c = current()
         errs = [e for e in validate(c) if not e.startswith("Erkennungsmodell")]
@@ -1052,6 +1127,8 @@ def main() -> None:
                         m.handle(data)
                         if data.get("event") != "progress" or time_ok():
                             show_progress()
+                    if data.get("event") == "review":
+                        state["review"] = data["action"]
                     if data.get("event") == "error":
                         log("FEHLER: " + data.get("message", ""))
                     elif data.get("event") == "end" and data.get("log_human"):

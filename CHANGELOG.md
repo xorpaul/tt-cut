@@ -27,6 +27,8 @@ All notable changes to this project are documented in this file. The format is b
 - `"ready_sides": "any"` in the zones file: one player in ready stance is enough.
 - Windows: ffmpeg and other child processes no longer open console windows when ttcut is started from the GUI.
 - GUI comfort features, ported and reworked from a Gemini variant: dark mode, ffmpeg folder (also used for ttcut; winget installation found automatically), banner with "Pakete jetzt installieren" when Python packages are missing, video preview (three frames per video), "Zonen zeigen" (zones of the zones file or the detector with the pose model on the middle frame), league browser ("Runde durchsuchen…": all played games of a click-tt group, searchable, cached for a day, picks report, game, names and set scores), device names with icons on Windows, version (git describe) in the window title.
+- `review` and "Schnitt prüfen…" in the GUI: correct the detected rallies in the browser on the original video (local page, small video copies, timeline, keys, list of doubtful places); `--reviewed` cuts the corrected rallies.
+- `improve` and "Modell verbessern": train on all checked videos of a camera position; missing play counts double, and the new detector is only kept if it beats the current one on videos it was not trained on.
 - `run` and `cut` keep everything after the last rally of the last video, e.g. the handshake (`--trim-end` or the GUI checkbox turns it off).
 - GUI: "Puffer oben auch mit Modell verwenden" passes the padding fields together with a detector.
 - `preview --detector` shows the zones stored in a detector; without `--at` the frame is taken from the middle of the video.
