@@ -36,10 +36,12 @@ Das Pose-Modell `yolov8n-pose.pt` lädt ultralytics beim ersten Aufruf herunter.
 .venv/bin/python gui.py
 ```
 
-- **Videos:** Dateien hinzufügen, entfernen und mit ▲/▼ in Aufnahme-Reihenfolge bringen; Ausgabedatei wählen.
-- **Spiel:** Rundenspiel (Spielbericht-URL von mytischtennis.de/click-tt eintragen, „Spielbericht laden“, Spiel auswählen; Spielerfilter z. B. den eigenen Namen), Firmenrunde Karlsruhe oder Turnier / Vereinsmeisterschaft / freies Spiel (Veranstaltung und Runde frei eingeben, z. B. „Vereinsmeisterschaften Neureut 2026“). Namen und Satzergebnisse werden beim Rundenspiel aus dem Spielbericht übernommen, sonst von Hand eingetragen. Die Satzergebnisse prüfen die Zahl der erkannten Ballwechsel pro Satz.
+- **Oben:** FFmpeg-Ordner (leer = ffmpeg aus PATH oder aus einer winget-Installation; der Ordner gilt auch für ttcut) und Umschalter hell/dunkel. Fehlen Python-Pakete, erscheint ein Hinweis mit „Pakete jetzt installieren“ (`pip install -r requirements.txt`; für die GPU braucht torch die CUDA-Version, siehe GPU).
+- **Videos:** Dateien hinzufügen, entfernen und mit ▲/▼ in Aufnahme-Reihenfolge bringen; Ausgabedatei wählen. „Vorschau“ (oder Doppelklick) zeigt drei Bilder bei 35, 50 und 65 % jedes Videos, mit Blättern zwischen den Videos.
+- **Spiel:** Rundenspiel (Spielbericht-URL von mytischtennis.de/click-tt eintragen, „Spielbericht laden“, Spiel auswählen; Spielerfilter z. B. den eigenen Namen; oder „Runde durchsuchen…“: alle gespielten Begegnungen der Liga mit jedem Einzel und Doppel, durchsuchbar nach Verein, Spieler oder Datum, Doppelklick übernimmt Spielbericht, Spiel, Namen und Satzergebnisse; die Liga-URL ist eine beliebige click-tt-Seite der Gruppe, z. B. die Tabelle; der Spielplan wird einen Tag in `~/.ttcut_league_cache.json` gehalten, „Aktualisieren“ lädt nur neue Spielberichte), Firmenrunde Karlsruhe oder Turnier / Vereinsmeisterschaft / freies Spiel (Veranstaltung und Runde frei eingeben, z. B. „Vereinsmeisterschaften Neureut 2026“). Namen und Satzergebnisse werden beim Rundenspiel aus dem Spielbericht übernommen, sonst von Hand eingetragen. Die Satzergebnisse prüfen die Zahl der erkannten Ballwechsel pro Satz.
 - **Scoreboard:** einbrennen ja/nein, erster Aufschlag, Best of, Position, Punktfolge (eine Zeile pro Satz aus T/B).
 - **Hardware:** „GPU erkennen“ stellt Erkennung (CUDA), Dekodierung (NVDEC) und Kodierung (NVENC) passend ein; beim ersten Start automatisch.
+- **Erweitert:** Glättungswerte, Zonendatei, Erkennungsmodell, „Aus Handschnitt lernen…“ und „Zonen zeigen“: ein Bild aus der Mitte des markierten Videos mit den Zonen (beim Modell dessen Zonen), erkannten Personen, Fußpunkten und Kniewinkeln, um zu prüfen, ob die Zonen zur Kamera passen und kein Spieler vom Nachbartisch darin steht.
 - **Nur prüfen** analysiert und vergleicht mit den Satzergebnissen, ohne zu schneiden. **Analysieren + Schneiden** erzeugt das Video. Die Ausgabe von ttcut erscheint rechts im Fenster.
 - **Fortschritt:** Gesamtbalken über alle Dateien und Schritte (Analyse, Schneiden, Einbrennen) und ein Balken für den aktuellen Schritt, dazu fps, Faktor zur Echtzeit und Restzeit. Während der Analyse steht darunter der aktuelle Satz mit der Zahl der erkannten Ballwechsel; mit Punktfolge (T/B) auch der daraus berechnete Stand, mit Satzergebnis zum Vergleich die erwartete Punktzahl.
 - **Sätze:** Tabelle aller Sätze mit Datei, erkannten Ballwechseln, Ergebnis laut Spielbericht, Abweichung, Stand und Zeit im Video; Abweichungen rot.
@@ -137,6 +139,32 @@ Wenn es zu den Rohvideos schon einen von Hand geschnittenen Film gibt, erzeugt `
 - Danach misst `eval` jedes Rohvideo gegen die Labels. Mit mehreren Spielen als Maßstab lassen sich Parameter belastbar einstellen.
 
 Wenn ein Ergebnis nicht passt: Zeitstempel im Original notieren (die Segmentliste von `run`/`segments` zeigt sie), mit `preview --at <Sekunde> --model yolov8n-pose.pt` die Entscheidung an diesem Bild ansehen, dann Glättung, Zonen oder Kniewinkel anpassen und mit `eval` prüfen, dass andere Sätze nicht schlechter werden.
+
+### Gelernte Erkennung pro Kameraposition
+
+Die Regel (Spieler in der Zone, Knie gebeugt) funktioniert, wenn von beiden Spielern die Beine zu sehen sind. Steht die Kamera seitlich hinter dem Tisch, verdeckt der Tisch die Beine des hinteren Spielers, und die Regel behält zu viel. Dann hilft ein Erkennungsmodell, das aus einem von Hand geschnittenen Satz lernt:
+
+1. Einen Satz von Hand schneiden und daraus Labels erzeugen (`from-edit`, ohne Scoreboard mit `--no-score`).
+2. Alle Videos analysieren (`run ... --dry-run`); die Analyse speichert die Posen aller Personen in `<video>.ttcut.poses.json`.
+3. Lernen, optional mit den Satzergebnissen aller Videos, damit auch die Zahl der Ballwechsel in den übrigen Sätzen passt:
+
+   ```bash
+   .venv/bin/python ttcut.py learn MVI_1158.MP4 MVI_1159.MP4 MVI_1160.MP4 MVI_1161.MP4 MVI_1162.MP4 --zones zones.seitlich.json --expect 11:8,11:8,5:11,4:11,11:8 -o detector.seitlich.json
+   ```
+
+4. Mit `--detector detector.seitlich.json` schneiden (`run`, `cut`, `segments`, `eval`, `label`). Die Glättungswerte kommen dann aus dem Modell; einzelne Werte lassen sich trotzdem überschreiben, z. B. `--pre 1 --post 1` für etwas großzügigere Schnitte.
+
+Merkmale sind Kopfhöhe, Rumpf, Knie- und Ellbogenwinkel, Handgelenk und Bewegung beider Spieler, jeweils über beide Körperseiten (Links- und Rechtshänder sehen gleich aus) und pro Video normiert. `learn` meldet eine Kreuzvalidierung (gelernt auf der einen Hälfte eines Videos, gemessen auf der anderen). Ein Modell gilt für eine Kameraposition: das Modell für die seitliche Kamera ist auf der Neureut-Perspektive schlechter als die Regel. Im Repo liegen `zones.seitlich.json` und `detector.seitlich.json` für die Kamera seitlich hinter dem Tisch.
+
+In der GUI unter „Erweitert“: Erkennungsmodell wählen, oder „Aus Handschnitt lernen…“ (führt Schritte 1 bis 3 mit den Videos und Satzergebnissen aus dem Fenster aus und setzt das Modell).
+
+Sind es genauso viele Videos wie Satzergebnisse, gilt jedes Video als ein Satz; so teilt die lange Pause beim Seitenwechsel im Entscheidungssatz den Satz nicht.
+
+Bei Kamerapositionen, in denen die Beine des hinteren Spielers verdeckt sind, kann die Regel auch mit `"ready_sides": "any"` in der Zonendatei arbeiten: dann reicht ein Spieler in Bereitschaftsstellung.
+
+### Handschlag am Spielende
+
+`run` und `cut` behalten im letzten Video alles nach dem letzten Ballwechsel bis zum Ende der Aufnahme, damit der Handschlag drauf ist. Abschalten mit `--trim-end` oder in der GUI unter „Erweitert“.
 
 ## GPU (NVIDIA)
 

@@ -21,7 +21,24 @@ All notable changes to this project are documented in this file. The format is b
 - `report.py`: reads a click-tt Spielbericht from mytischtennis.de (teams, date, players and set scores per match).
 - `gui.py` and `start_gui.bat`: tkinter window for Windows with video list, match type (league match from a click-tt report, Firmenrunde Karlsruhe, tournament / club championship / free game), names, set scores, scoreboard, hardware detection, progress bars, live score, table of all sets and buttons for the debug logs and a compact AI summary.
 - `projektkonzept_tischtennis_auto_cut.md`, README, `zones.json`, `match.example.json`.
+- Learned detector per camera position: `analyze` stores all poses in `<video>.ttcut.poses.json`; `learn` fits a logistic regression on pose features (head height, torso, knee, elbow, wrist, movement of each side's player, combined over both body sides) from labelled videos, picks threshold and smoothing by cross-validation and, with `--expect`, by the number of points of the other sets; `--detector` uses it in `run`, `cut`, `segments`, `eval` and `label`.
+- GUI: detector file, zones file chooser and "Aus Handschnitt lernen…" (from-edit, analysis and learn in one go).
+- `zones.seitlich.json` and `detector.seitlich.json` for a camera behind the side of the table, where the table hides the far player's legs (trained on one hand-cut set).
+- `"ready_sides": "any"` in the zones file: one player in ready stance is enough.
+- Windows: ffmpeg and other child processes no longer open console windows when ttcut is started from the GUI.
+- GUI comfort features, ported and reworked from a Gemini variant: dark mode, ffmpeg folder (also used for ttcut; winget installation found automatically), banner with "Pakete jetzt installieren" when Python packages are missing, video preview (three frames per video), "Zonen zeigen" (zones of the zones file or the detector with the pose model on the middle frame), league browser ("Runde durchsuchen…": all played games of a click-tt group, searchable, cached for a day, picks report, game, names and set scores), device names with icons on Windows, version (git describe) in the window title.
+- `run` and `cut` keep everything after the last rally of the last video, e.g. the handshake (`--trim-end` or the GUI checkbox turns it off).
+- GUI: "Puffer oben auch mit Modell verwenden" passes the padding fields together with a detector.
+- `preview --detector` shows the zones stored in a detector; without `--at` the frame is taken from the middle of the video.
 
 ### Changed
 
+- When there are as many set scores as videos, every video is one set (the long pause at the change of ends in the deciding set no longer splits it).
+- `run` analyses videos again whose analysis has no pose file yet.
+- `from-edit` writes no label file for source videos that are not in the edit.
 - Default padding is `--pre 0.5` / `--post 2.0` (was 1.0 / 1.0), measured against a hand-made edit: rallies there end about 2 s later than detected.
+
+### Fixed
+
+- `segments --expect` crashed.
+- An analysis without decoded frames stops with a message instead of a traceback.

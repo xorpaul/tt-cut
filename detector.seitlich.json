@@ -1,0 +1,168 @@
+{
+ "kind": "ttcut-pose-logreg",
+ "version": 1,
+ "features": [
+  "near_pres",
+  "near_top",
+  "near_height",
+  "near_cx",
+  "near_torso",
+  "near_lean",
+  "near_knee",
+  "near_elbow",
+  "near_wrist",
+  "near_move",
+  "near_armmove",
+  "far_pres",
+  "far_top",
+  "far_height",
+  "far_cx",
+  "far_torso",
+  "far_lean",
+  "far_knee",
+  "far_elbow",
+  "far_wrist",
+  "far_move",
+  "far_armmove"
+ ],
+ "weights": [
+  -0.20527,
+  0.73223,
+  0.61142,
+  -0.16097,
+  -0.0435,
+  -0.38673,
+  0.26022,
+  0.2551,
+  -0.35259,
+  -0.1283,
+  -0.03953,
+  -0.03046,
+  0.52536,
+  0.23743,
+  -0.02286,
+  0.46391,
+  -0.00781,
+  0.15748,
+  0.18509,
+  -0.20132,
+  -0.15813,
+  -0.24747,
+  0.84174,
+  1.36623,
+  0.33534,
+  -0.91576,
+  -0.57476,
+  0.05445,
+  -0.3691,
+  0.50783,
+  -1.73854,
+  -0.00712,
+  0.51455,
+  0.78028,
+  1.03528,
+  0.14781,
+  0.20528,
+  0.5607,
+  -0.11669,
+  -0.25104,
+  0.20011,
+  -0.932,
+  0.08268,
+  0.34135,
+  -0.07154
+ ],
+ "threshold": 0.6,
+ "params": {
+  "max_gap": 2.0,
+  "min_len": 2.0,
+  "pre": 0,
+  "post": 0
+ },
+ "zones": {
+  "_comment": "Kameraposition seitlich hinter dem Tisch vorderer Spieler links mit sichtbaren Fuessen, hinterer Spieler rechts, seine Beine verdeckt der Tisch (Fusspunkt = Unterkante der Box). Die vordere Zone beginnt erst unterhalb der Spieler am Nachbartisch links. Mit 'ttcut.py preview' pruefen.",
+  "sides": {
+   "near": [
+    [
+     0.0,
+     0.68
+    ],
+    [
+     0.62,
+     0.68
+    ],
+    [
+     0.62,
+     1.0
+    ],
+    [
+     0.0,
+     1.0
+    ]
+   ],
+   "far": [
+    [
+     0.47,
+     0.4
+    ],
+    [
+     0.86,
+     0.4
+    ],
+    [
+     0.86,
+     0.74
+    ],
+    [
+     0.47,
+     0.74
+    ]
+   ]
+  },
+  "ready_sides": "any",
+  "min_ready_per_side": 1,
+  "crouch_knee_angle": 155,
+  "keypoint_conf": 0.4,
+  "person_conf": 0.35
+ },
+ "trained_on": [
+  "MVI_1158.MP4"
+ ],
+ "labelled_rallies": 19,
+ "cross_validation": {
+  "rally_seconds": 127.9,
+  "missing_s": 17.8,
+  "pause_kept_s": 34.6,
+  "rallies": 18,
+  "detected": 17,
+  "found": 16
+ },
+ "counts": [
+  {
+   "video": "MVI_1158.MP4",
+   "points": 19,
+   "detected": 20
+  },
+  {
+   "video": "MVI_1159.MP4",
+   "points": 19,
+   "detected": 19
+  },
+  {
+   "video": "MVI_1160.MP4",
+   "points": 16,
+   "detected": 16
+  },
+  {
+   "video": "MVI_1161.MP4",
+   "points": 15,
+   "detected": 16
+  },
+  {
+   "video": "MVI_1162.MP4",
+   "points": 19,
+   "detected": 19
+  }
+ ],
+ "created": "2026-12-16T15:16:48"
+}

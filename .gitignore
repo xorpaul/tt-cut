@@ -7,3 +7,5 @@ ttcut-*/
 *.debug.log
 *.debug.jsonl
 *.match.json
+*.ttcut.poses.json
+*.truth.csv

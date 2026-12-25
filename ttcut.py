@@ -10,6 +10,7 @@ Pipeline (see projektkonzept_tischtennis_auto_cut.md):
   label     write a proposal of the true rallies to correct by hand
   eval      compare the detected rallies with hand-made labels
   from-edit labels for eval from a video you cut by hand
+  learn     train a detector for a camera position from labelled videos
   run       analyze + segments + cut for one or more input files
 """
 from __future__ import annotations
@@ -357,17 +358,22 @@ def person_from_pose(box, kpts, kconf, img_w, img_h, cfg) -> Person:
 
 def judge_frame(persons: list[Person], cfg: dict) -> tuple[bool, dict]:
     """A rally is on when every side has at least `min_ready_per_side` players
-    in its zone, and at least one of them in ready stance (crouched)."""
+    in its zone, and a player in ready stance (crouched) on every side, or
+    with "ready_sides": "any" on at least one side (for camera positions
+    where the table hides the legs of the far player)."""
     need = cfg.get("min_ready_per_side", 1)
+    any_side = cfg.get("ready_sides", "all") == "any"
     detail = {}
-    active = True
+    present = True
+    ready_sides = 0
     for name, poly in cfg["sides"].items():
         inside = [p for p in persons if point_in_polygon(p.foot_x, p.foot_y, poly)]
         ready = [p for p in inside if p.crouch]
         detail[f"{name}_in"] = len(inside)
         detail[f"{name}_ready"] = len(ready)
-        if len(inside) < need or not ready:
-            active = False
+        present &= len(inside) >= need
+        ready_sides += bool(ready)
+    active = present and (ready_sides >= 1 if any_side else ready_sides == len(cfg["sides"]))
     return active, detail
 
 
@@ -391,24 +397,31 @@ def analyze(video: Path, zones: dict, model_name: str, out_csv: Path, width: int
     REP.event("analyze_start", video=str(video), video_no=video_no, keyframes=len(times), device=device,
               fp16=half, hwaccel=hwaccel, model=model_name, width=width, zones=zones)
     rows = []
+    poses = []
+    person_conf = zones.get("person_conf", 0.35)
     t_start = None
     last = 0.0
     for i, frame in iter_keyframes(video, width, hwaccel):
         if i >= len(times):
             break
         h, w = frame.shape[:2]
-        res = model.predict(frame, classes=[0], conf=zones.get("person_conf", 0.35),
+        res = model.predict(frame, classes=[0], conf=min(POSE_CONF, person_conf),
                             device=device, quantize=16 if half else None, verbose=False)[0]
         persons = []
+        frame_poses = []
         if res.keypoints is not None and len(res.boxes):
             boxes = res.boxes.xyxy.cpu().numpy()
             kp = res.keypoints.xy.cpu().numpy()
             kc = res.keypoints.conf.cpu().numpy() if res.keypoints.conf is not None else None
             for b, k, c, bc in zip(boxes, kp, kc if kc is not None else [[1.0] * 17] * len(boxes),
                                    res.boxes.conf.cpu().numpy()):
+                frame_poses.append(pack_pose(b, k, c, float(bc), w, h))
+                if bc < person_conf:
+                    continue
                 p = person_from_pose(b, k, c, w, h, zones)
                 p.conf = float(bc)
                 persons.append(p)
+        poses.append({"t": round(times[i], 3), "p": frame_poses})
         active, detail = judge_frame(persons, zones)
         row = {"t": round(times[i], 3), "active": int(active), "persons": len(persons), **detail}
         rows.append(row)
@@ -439,16 +452,277 @@ def analyze(video: Path, zones: dict, model_name: str, out_csv: Path, width: int
     print(file=sys.stderr)
     REP.event("analyze_end", video=str(video), video_no=video_no, frames=len(rows),
               seconds=round(time.time() - (t_start or time.time()), 1))
+    if not rows:
+        sys.exit(f"{video}: no keyframes decoded (ffmpeg problem? see the debug log)")
     with out_csv.open("w", newline="") as f:
         wr = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         wr.writeheader()
         wr.writerows(rows)
+    poses_path(out_csv).write_text(json.dumps({"version": 1, "width": width, "model": model_name,
+                                               "frames": poses}, separators=(",", ":")))
     return rows
 
 
-def read_csv(path: Path) -> list[dict]:
+# --------------------------------------------------------------------------
+# learned detector: pose features + logistic regression, trained on labels
+# (e.g. from a hand-cut first set via from-edit), per camera position
+# --------------------------------------------------------------------------
+
+POSE_CONF = 0.25          # detections down to this confidence are kept in the pose file
+NOSE, L_SH, R_SH, L_EL, R_EL, L_WR, R_WR = 0, 5, 6, 7, 8, 9, 10
+POSE_FEATURES = ["pres", "top", "height", "cx", "torso", "lean", "knee", "elbow", "wrist", "move", "armmove"]
+
+
+def poses_path(csv_path: Path) -> Path:
+    """<video>.ttcut.csv -> <video>.ttcut.poses.json"""
+    return csv_path.with_suffix(".poses.json")
+
+
+def pack_pose(box, kpts, kconf, conf: float, w: int, h: int) -> list:
+    """One person as a flat list: conf, box (4), 17 keypoints x/y, 17 confidences; normalised."""
+    out = [round(conf, 3), *(round(float(v), 4) for v in (box[0] / w, box[1] / h, box[2] / w, box[3] / h))]
+    for x, y in kpts:
+        out += [round(float(x) / w, 4), round(float(y) / h, 4)]
+    return out + [round(float(c), 2) for c in kconf]
+
+
+def unpack_pose(v: list) -> tuple[float, list[float], list[tuple[float, float]], list[float]]:
+    kp = [(v[5 + 2 * i], v[6 + 2 * i]) for i in range(17)]
+    return v[0], v[1:5], kp, v[39:56]
+
+
+def side_player(frame_poses: list, poly: list, zones: dict):
+    """The biggest person whose foot point (lower ankle, else bottom of the
+    box) is in the side's zone."""
+    kmin = zones.get("keypoint_conf", 0.4)
+    best = None
+    for v in frame_poses:
+        conf, box, kp, kc = unpack_pose(v)
+        if conf < zones.get("person_conf", 0.35):
+            continue
+        ankles = [kp[i] for i in (L_ANKLE, R_ANKLE) if kc[i] >= kmin]
+        fx, fy = ((sum(a[0] for a in ankles) / len(ankles), max(a[1] for a in ankles)) if ankles
+                  else ((box[0] + box[2]) / 2, box[3]))
+        if point_in_polygon(fx, fy, poly) and (best is None or box[3] - box[1] > best[1][3] - best[1][1]):
+            best = (conf, box, kp, kc)
+    return best
+
+
+def player_features(pl, prev, kmin: float) -> dict:
+    """Posture of one player, scaled by the height of the box. Both body
+    sides are combined (min/max), so left- and right-handers look alike."""
+    nan = float("nan")
+    if pl is None:
+        return {"pres": 0.0}
+    _, box, kp, kc = pl
+    bh = max(1e-3, box[3] - box[1])
+    ok = lambda *ix: min(kc[i] for i in ix) >= kmin
+    mid = lambda a, b: ((kp[a][0] + kp[b][0]) / 2, (kp[a][1] + kp[b][1]) / 2)
+    sh, hip = mid(L_SH, R_SH), mid(L_HIP, R_HIP)
+    knees = [angle(kp[a], kp[b], kp[c]) for a, b, c in ((L_HIP, L_KNEE, L_ANKLE), (R_HIP, R_KNEE, R_ANKLE)) if ok(a, b, c)]
+    elbows = [angle(kp[a], kp[b], kp[c]) for a, b, c in ((L_SH, L_EL, L_WR), (R_SH, R_EL, R_WR)) if ok(a, b, c)]
+    wrists = [kp[i][1] for i in (L_WR, R_WR) if kc[i] >= kmin]
+    f = {"pres": 1.0, "top": box[1], "height": bh, "cx": (box[0] + box[2]) / 2,
+         "torso": (hip[1] - sh[1]) / bh if ok(L_SH, R_SH, L_HIP, R_HIP) else nan,
+         "lean": abs(hip[0] - sh[0]) / bh if ok(L_SH, R_SH, L_HIP, R_HIP) else nan,
+         "knee": min(knees) if knees else nan,
+         "elbow": min(elbows) if elbows else nan,
+         "wrist": (min(wrists) - sh[1]) / bh if wrists and ok(L_SH, R_SH) else nan}
+    if prev is not None:
+        _, pbox, pkp, _ = prev
+        f["move"] = math.hypot((kp[L_HIP][0] + kp[R_HIP][0] - pkp[L_HIP][0] - pkp[R_HIP][0]) / 2,
+                               (kp[L_HIP][1] + kp[R_HIP][1] - pkp[L_HIP][1] - pkp[R_HIP][1]) / 2) / bh
+        f["armmove"] = max(math.hypot(kp[i][0] - pkp[i][0], kp[i][1] - pkp[i][1]) for i in (L_WR, R_WR)) / bh
+    return f
+
+
+def pose_rows(frames: list[dict], zones: dict) -> list[dict]:
+    rows = []
+    prev: dict = {}
+    for fr in frames:
+        row = {"t": fr["t"]}
+        for side, poly in zones["sides"].items():
+            pl = side_player(fr["p"], poly, zones)
+            for k, val in player_features(pl, prev.get(side), zones.get("keypoint_conf", 0.4)).items():
+                row[f"{side}_{k}"] = val
+            prev[side] = pl
+        rows.append(row)
+    return rows
+
+
+def feature_matrix(rows: list[dict], names: list[str]):
+    """Standardised per video (so the model does not depend on distances and
+    sizes in one particular recording), missing values = video mean, plus the
+    mean over the neighbouring keyframes and a bias column."""
+    import numpy as np
+    import warnings
+    x = np.array([[r.get(k, np.nan) for k in names] for r in rows], float)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)      # columns that are all missing
+        mu = np.nanmean(x, 0)
+        sd = np.nanstd(x, 0)
+    mu = np.nan_to_num(mu)
+    sd = np.where(np.nan_to_num(sd) > 1e-6, np.nan_to_num(sd), 1.0)
+    z = np.nan_to_num((x - mu) / sd)
+    ctx = (np.vstack([z[:1], z[:-1]]) + z + np.vstack([z[1:], z[-1:]])) / 3
+    return np.hstack([z, ctx, np.ones((len(z), 1))])
+
+
+def fit_logreg(x, y, l2: float = 1.0, iters: int = 3000, lr: float = 0.1):
+    import numpy as np
+    w = np.zeros(x.shape[1])
+    for _ in range(iters):
+        pr = 1 / (1 + np.exp(-x @ w))
+        w -= lr * (x.T @ (pr - y) + l2 * w) / len(y)
+    return w
+
+
+def load_detector(path: str | Path | None) -> dict | None:
+    if not path:
+        return None
+    d = json.loads(Path(path).read_text(encoding="utf-8"))
+    if d.get("kind") != "ttcut-pose-logreg":
+        sys.exit(f"{path}: not a ttcut detector file")
+    return d
+
+
+def detector_scores(csv_path: Path, det: dict):
+    import numpy as np
+    pp = poses_path(csv_path)
+    if not pp.exists():
+        sys.exit(f"{pp} missing: the analysis was made by an older ttcut without poses; "
+                 f"analyze again (run --reanalyze)")
+    frames = json.loads(pp.read_text())["frames"]
+    rows = pose_rows(frames, det["zones"])
+    s = 1 / (1 + np.exp(-feature_matrix(rows, det["features"]) @ np.array(det["weights"])))
+    return [r["t"] for r in rows], s
+
+
+def read_csv(path: Path, detector: dict | None = None) -> list[dict]:
+    """Per keyframe t and active: from the rule (CSV) or, with a learned
+    detector, from its score on the stored poses."""
+    if detector:
+        times, s = detector_scores(path, detector)
+        th = detector["threshold"]
+        return [{"t": t, "active": int(v > th), "score": float(v)} for t, v in zip(times, s)]
     with path.open() as f:
         return [{"t": float(r["t"]), "active": int(r["active"])} for r in csv.DictReader(f)]
+
+
+def _rows_for_training(videos: list[Path], zones: dict, points: list[int | None]):
+    import numpy as np
+    data = []
+    for v, pts in zip(videos, points):
+        csv_path = v.with_suffix(".ttcut.csv")
+        pp = poses_path(csv_path)
+        if not pp.exists():
+            sys.exit(f"{pp} missing: run 'analyze' (or run --reanalyze) on {v} first")
+        truth_path = v.with_suffix(".truth.csv")
+        truth = read_labels(truth_path) if truth_path.exists() else None
+        if truth is None and pts is None:
+            sys.exit(f"{v}: neither labels ({truth_path.name}, from 'from-edit' or 'label') "
+                     f"nor a set score (--expect)")
+        rows = pose_rows(json.loads(pp.read_text())["frames"], zones)
+        y = np.array([any(s <= r["t"] <= e for s, e in truth) for r in rows], float) if truth else None
+        data.append({"video": v, "rows": rows, "y": y, "truth": truth, "points": pts,
+                     "kf": keyframe_times(v), "dur": probe_video(v)[2]})
+    return data
+
+
+def learn(videos: list[Path], zones: dict, out: Path, set_gap: float,
+          expected: list[tuple[int, int]] | None = None, count_weight: float = 5.0) -> dict:
+    """Fit the detector on labelled videos (<video>.truth.csv) and pick
+    threshold and smoothing. Labelled videos are split into two halves in
+    time: the model is fitted on one and the settings are scored on the
+    other, so the reported numbers are not measured on the training data.
+    `expected` (one set score per video, in order) adds videos without labels:
+    for them the number of detected rallies should match the points."""
+    import numpy as np
+
+    names = [f"{side}_{f}" for side in zones["sides"] for f in POSE_FEATURES]
+    points = [a + b for a, b in expected] if expected else []
+    points += [None] * (len(videos) - len(points))
+    data = _rows_for_training(videos, zones, points)
+    labelled = [d for d in data if d["truth"]]
+    if not labelled:
+        sys.exit("learn needs at least one video with labels (<video>.truth.csv)")
+    for d in data:
+        d["x"] = feature_matrix(d["rows"], names)
+    for d in labelled:
+        d["x"] = feature_matrix(d["rows"], names)
+        mid = d["rows"][len(d["rows"]) // 2]["t"]
+        d["halves"] = [np.array([r["t"] < mid for r in d["rows"]]), np.array([r["t"] >= mid for r in d["rows"]])]
+        d["truth_h"] = [[iv for iv in d["truth"] if iv[1] < mid], [iv for iv in d["truth"] if iv[0] >= mid]]
+
+    def fit_on(mask_of):
+        x = np.vstack([d["x"][mask_of(d)] for d in labelled])
+        y = np.concatenate([d["y"][mask_of(d)] for d in labelled])
+        return fit_logreg(x, y)
+
+    def score(d, w):
+        return 1 / (1 + np.exp(-d["x"] @ w))
+
+    grid = [(th, g, ml, pre, post) for th in (0.4, 0.5, 0.6, 0.7) for g in (1.0, 1.5, 2.0, 2.5)
+            for ml in (1.0, 1.5, 2.0, 3.0) for pre, post in ((0, 0), (0.5, 0.5), (0, 1), (0.5, 1), (1, 1))]
+
+    def cost(rows, s, truth, d, c):
+        th, g, ml, pre, post = c
+        p = Params(max_gap=g, min_len=ml, pre=pre, post=post, set_gap=set_gap)
+        act = [{"t": r["t"], "active": int(v > th)} for r, v in zip(rows, s)]
+        ph = rally_phases(act, p)
+        segs = build_segments(act, d["kf"], d["dur"], p, ph)
+        r = evaluate(truth, segs)
+        return r["rally_seconds_missing"] + r["pause_seconds_kept"] + 5 * abs(len(ph) - len(truth)), r, len(ph)
+
+    def n_rallies(d, s, c):
+        # counted like the check against the result and the scoreboard: detected rallies (phases)
+        th, g, ml, pre, post = c
+        p = Params(max_gap=g, min_len=ml, pre=pre, post=post, set_gap=set_gap)
+        return len(rally_phases([{"t": r["t"], "active": int(v > th)} for r, v in zip(d["rows"], s)], p))
+
+    # cross-validation over the halves: fit on one half, score the settings on the other
+    folds = []
+    for h in (0, 1):
+        w = fit_on(lambda d: d["halves"][1 - h])
+        for d in labelled:
+            m = d["halves"][h]
+            folds.append((d, [r for r, k in zip(d["rows"], m) if k], score(d, w)[m], d["truth_h"][h]))
+    w_all = fit_on(lambda d: np.ones(len(d["rows"]), bool))
+    counted = [(d, score(d, w_all)) for d in data if d["points"] is not None]
+
+    def total_cost(c):
+        t = sum(cost(rows, s, tr, d, c)[0] for d, rows, s, tr in folds)
+        return t + count_weight * sum(abs(n_rallies(d, s, c) - d["points"]) for d, s in counted)
+    best = min(grid, key=total_cost)
+    cv = {"rally_seconds": 0.0, "missing_s": 0.0, "pause_kept_s": 0.0, "rallies": 0, "detected": 0, "found": 0}
+    for d, rows, s, tr in folds:
+        _, r, n = cost(rows, s, tr, d, best)
+        cv["rally_seconds"] += r["rally_seconds"]
+        cv["missing_s"] += r["rally_seconds_missing"]
+        cv["pause_kept_s"] += r["pause_seconds_kept"]
+        cv["rallies"] += r["rallies"]
+        cv["found"] += r["found"]
+        cv["detected"] += n
+    cv = {k: round(v, 1) if isinstance(v, float) else v for k, v in cv.items()}
+
+    w = w_all
+    th, g, ml, pre, post = best
+    counts = [{"video": d["video"].name, "points": d["points"], "detected": n_rallies(d, s, best)} for d, s in counted]
+    det = {"kind": "ttcut-pose-logreg", "version": 1, "features": names, "weights": [round(float(v), 5) for v in w],
+           "threshold": th, "params": {"max_gap": g, "min_len": ml, "pre": pre, "post": post},
+           "zones": zones, "trained_on": [d["video"].name for d in labelled],
+           "labelled_rallies": sum(len(d["truth"]) for d in labelled), "cross_validation": cv, "counts": counts,
+           "created": datetime.now().isoformat(timespec="seconds")}
+    out.write_text(json.dumps(det, indent=1, ensure_ascii=False), encoding="utf-8")
+    print(f"{out}: trained on {len(labelled)} labelled video(s) with {det['labelled_rallies']} rallies"
+          + (f", smoothing also checked on {len(counted)} set score(s)" if counted else ""))
+    print(f"  threshold {th}, max_gap {g}, min_len {ml}, pre {pre}, post {post}")
+    print(f"  cross-validation (fitted on one half, measured on the other): {cv['found']}/{cv['rallies']} rallies "
+          f"found, {cv['detected']} detected, {cv['missing_s']}s of {cv['rally_seconds']}s missing, "
+          f"{cv['pause_kept_s']}s pause kept")
+    for c in counts:
+        print(f"  {c['video']}: {c['detected']} rallies detected, {c['points']} points")
+    return det
 
 
 # --------------------------------------------------------------------------
@@ -464,6 +738,7 @@ class Params:
     post: float = 2.0        # padding after a rally: the hand-made edit lets rallies end later
     set_gap: float = 40.0    # a pause longer than this starts a new set
     min_set_rallies: int = 11  # a complete set has at least 11 points
+    detector: str | None = None  # learned detector file instead of the rule in the CSV
 
 
 def rally_phases(rows: list[dict], p: Params) -> list[tuple[float, float]]:
@@ -557,13 +832,16 @@ class Clip:
     out_end: float
 
 
-def plan_video(video: Path, csv_path: Path, p: Params) -> list[SetPlan]:
+def plan_video(video: Path, csv_path: Path, p: Params, single_set: bool = False) -> list[SetPlan]:
+    """The sets of one video. single_set: the whole video is one set (long
+    pauses inside, e.g. the change of ends at 5 points in the deciding set,
+    do not split it)."""
     _, _, dur = probe_video(video)
-    rows = read_csv(csv_path)
+    rows = read_csv(csv_path, load_detector(p.detector))
     rallies = rally_phases(rows, p)
     segs = build_segments(rows, keyframe_times(video), dur, p, rallies)
     plans = []
-    for st in split_sets(segs, p.set_gap):
+    for st in ([segs] if single_set and segs else split_sets(segs, p.set_gap)):
         inside = [r for r in rallies if st[0][0] <= r[0] < st[-1][1]]
         plans.append(SetPlan(video, st, inside))
     return plans
@@ -947,6 +1225,9 @@ def write_edit_labels(edited: Path, sources: list[Path], pieces: list[dict], set
     for v in sources:
         mine = [(pc["src_start"], pc["src_end"]) for pc in pieces if pc["video"] == v]
         out = v.with_suffix(".truth.csv")
+        if not mine:
+            print(f"{v.name}: not in the edit, no labels written")
+            continue
         if out.exists() and not force:
             sys.exit(f"{out} exists, use --force to overwrite")
         lines = [f"# Ballwechsel in {v.name}, aus dem Handschnitt {edited.name} abgeleitet",
@@ -1006,11 +1287,13 @@ def print_eval(video: Path, r: dict) -> None:
 # preview
 # --------------------------------------------------------------------------
 
-def preview(video: Path, zones: dict, at: float, out: Path, model_name: str | None) -> None:
+def preview(video: Path, zones: dict, at: float | None, out: Path, model_name: str | None) -> None:
     import cv2
     import numpy as np
 
-    src_w, src_h, _ = probe_video(video)
+    src_w, src_h, duration = probe_video(video)
+    if at is None:
+        at = duration / 2
     h = round(src_h * ANALYSIS_WIDTH / src_w / 2) * 2
     raw = subprocess.run(
         ["ffmpeg", "-v", "error", "-ss", str(at), "-i", str(video), "-frames:v", "1",
@@ -1037,7 +1320,7 @@ def preview(video: Path, zones: dict, at: float, out: Path, model_name: str | No
             cv2.circle(img, (fx, fy), 6, (0, 0, 255) if p.crouch else (255, 255, 255), -1)
             cv2.putText(img, f"{p.knee_angle:.0f}", (fx + 8, fy), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
         active, detail = judge_frame(persons, zones)
-        cv2.putText(img, f"{at:.1f}s active={int(active)} {detail}", (10, 30),
+        cv2.putText(img, f"{at:.1f}s rule: active={int(active)} {detail}", (10, 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255) if active else (255, 255, 255), 2)
     cv2.imwrite(str(out), img)
     print(out)
@@ -1055,6 +1338,9 @@ def add_hw(ap: argparse.ArgumentParser) -> None:
 
 
 def add_scoreboard(ap: argparse.ArgumentParser) -> None:
+    ap.add_argument("--trim-end", action="store_true",
+                    help="cut after the last rally of the last video too (default: keep everything to the end "
+                         "of that video, e.g. the handshake)")
     ap.add_argument("--title", help="event/match title, stored in the output and shown on the scoreboard")
     ap.add_argument("--expect", help="real set scores to check the detection against, e.g. '9:11,10:12,11:9'; "
                                      "default: set_scores from the match file")
@@ -1081,23 +1367,32 @@ def add_scoreboard(ap: argparse.ArgumentParser) -> None:
 
 def add_params(ap: argparse.ArgumentParser) -> None:
     d = Params()
-    ap.add_argument("--max-gap", type=float, default=d.max_gap, help="merge phases closer than this (s)")
-    ap.add_argument("--min-len", type=float, default=d.min_len, help="drop phases shorter than this (s)")
-    ap.add_argument("--pre", type=float, default=d.pre, help="padding before a rally (s)")
-    ap.add_argument("--post", type=float, default=d.post, help="padding after a rally (s)")
+    ap.add_argument("--detector", type=Path, metavar="DETECTOR.json",
+                    help="learned detector (see 'learn') instead of the rule; its smoothing settings are "
+                         "the defaults then")
+    ap.add_argument("--max-gap", type=float, help=f"merge phases closer than this (s, default {d.max_gap})")
+    ap.add_argument("--min-len", type=float, help=f"drop phases shorter than this (s, default {d.min_len})")
+    ap.add_argument("--pre", type=float, help=f"padding before a rally (s, default {d.pre})")
+    ap.add_argument("--post", type=float, help=f"padding after a rally (s, default {d.post})")
     ap.add_argument("--set-gap", type=float, default=d.set_gap, help="pause that starts a new set (s)")
     ap.add_argument("--min-set-rallies", type=int, default=d.min_set_rallies,
                     help="warn when a set has fewer rallies")
 
 
 def params_from(args) -> Params:
-    return Params(max_gap=args.max_gap, min_len=args.min_len, pre=args.pre, post=args.post,
-                  set_gap=args.set_gap, min_set_rallies=args.min_set_rallies)
+    """Smoothing from the command line, else from the detector, else the defaults."""
+    d = Params()
+    det = load_detector(args.detector) if getattr(args, "detector", None) else None
+    base = det["params"] if det else {}
+    pick = lambda name: getattr(args, name) if getattr(args, name) is not None else base.get(name, getattr(d, name))
+    return Params(max_gap=pick("max_gap"), min_len=pick("min_len"), pre=pick("pre"), post=pick("post"),
+                  set_gap=args.set_gap, min_set_rallies=args.min_set_rallies,
+                  detector=str(args.detector) if det else None)
 
 
 def segments_for(video: Path, csv_path: Path, p: Params) -> list[tuple[float, float]]:
     _, _, dur = probe_video(video)
-    return build_segments(read_csv(csv_path), keyframe_times(video), dur, p)
+    return build_segments(read_csv(csv_path, load_detector(p.detector)), keyframe_times(video), dur, p)
 
 
 def need_csv(video: Path, csv_path: Path | None) -> Path:
@@ -1163,7 +1458,24 @@ def print_segments(video: Path, sets, p: Params, total: float | None = None, fir
             print(f"  {fmt_time(s):>8} - {fmt_time(e):>8}  ({e - s:5.1f}s)")
 
 
+def hide_console_windows() -> None:
+    """Windows: started from the GUI (without a console), every ffmpeg/ffprobe
+    child would open its own console window. Suppress that for all children."""
+    if os.name != "nt":
+        return
+    no_window = 0x08000000      # CREATE_NO_WINDOW
+    orig_popen_init = subprocess.Popen.__init__
+
+    def popen_init(self, *a, **kw):
+        if not kw.get("creationflags"):
+            kw["creationflags"] = no_window
+        orig_popen_init(self, *a, **kw)
+
+    subprocess.Popen.__init__ = popen_init
+
+
 def main() -> None:
+    hide_console_windows()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -1192,7 +1504,8 @@ def main() -> None:
     p = sub.add_parser("preview", help="draw zones (and detections) on one frame")
     p.add_argument("video", type=Path)
     p.add_argument("--zones", type=Path, default=Path("zones.json"))
-    p.add_argument("--at", type=float, default=10.0, help="time in seconds")
+    p.add_argument("--detector", type=Path, help="show the zones stored in this detector instead")
+    p.add_argument("--at", type=float, help="time in seconds (default: middle of the video)")
     p.add_argument("--model", help="also run the pose model, e.g. yolov8n-pose.pt")
     p.add_argument("-o", "--out", type=Path, default=Path("preview.jpg"))
 
@@ -1224,6 +1537,15 @@ def main() -> None:
     fe.add_argument("--top", default="Oben")
     fe.add_argument("--bottom", default="Unten")
 
+    ln = sub.add_parser("learn", help="train a detector for one camera position from labelled videos")
+    ln.add_argument("videos", type=Path, nargs="+", help="analysed videos with <video>.truth.csv labels")
+    ln.add_argument("--zones", type=Path, default=Path("zones.json"),
+                    help="zones that tell the players of each side apart (stored in the detector)")
+    ln.add_argument("-o", "--out", type=Path, required=True, help="detector file to write, e.g. detector.seitlich.json")
+    ln.add_argument("--set-gap", type=float, default=Params().set_gap)
+    ln.add_argument("--expect", help="set scores, one per video in the order given, e.g. '11:8,11:8,5:11': "
+                                     "videos without labels count with their number of points")
+
     r = sub.add_parser("run", help="analyze + cut in one go")
     r.add_argument("videos", type=Path, nargs="+")
     r.add_argument("-o", "--output", type=Path, required=True)
@@ -1252,14 +1574,15 @@ def main() -> None:
             sets = split_sets(segs, p.set_gap)
             print_segments(args.video, sets, p, probe_video(args.video)[2])
             if args.expect:
-                check_expected([len(st) for st in plan_video(args.video, need_csv(args.video, args.csv), p)],
+                check_expected([len(sp.rallies) for sp in plan_video(args.video, need_csv(args.video, args.csv), p)],
                                parse_set_scores(args.expect))
     elif args.cmd == "label":
         p = params_from(args)
         out = args.out or args.video.with_suffix(".truth.csv")
         if out.exists() and not args.force:
             sys.exit(f"{out} exists, use --force to overwrite your corrections")
-        write_labels(out, args.video, rally_phases(read_csv(need_csv(args.video, args.csv)), p), p.set_gap)
+        write_labels(out, args.video, rally_phases(read_csv(need_csv(args.video, args.csv), load_detector(p.detector)),
+                                                   p), p.set_gap)
         print(out)
     elif args.cmd == "eval":
         p = params_from(args)
@@ -1288,8 +1611,12 @@ def main() -> None:
                                        "points_at": [[t for t, _ in st] for st in sets]},
                                       indent=2, ensure_ascii=False), encoding="utf-8")
             print(f"{out}: Punktfolge aus dem Scoreboard des Schnitts (first_server/Namen bitte pruefen)")
+    elif args.cmd == "learn":
+        learn(args.videos, load_zones(args.zones), args.out, args.set_gap,
+              parse_set_scores(args.expect) if args.expect else None)
     elif args.cmd == "preview":
-        preview(args.video, load_zones(args.zones), args.at, args.out, args.model)
+        zones = load_detector(args.detector)["zones"] if args.detector else load_zones(args.zones)
+        preview(args.video, zones, args.at, args.out, args.model)
     elif args.cmd in ("cut", "run"):
         base = None if args.no_debug_log else (args.debug_log or args.output.with_suffix(""))
         REP.open(base, args.events)
@@ -1345,22 +1672,30 @@ def cut_or_run(args, default_csv) -> None:
     todo = {}
     if args.cmd == "run":
         for v in args.videos:
-            if args.reanalyze or not default_csv(v).exists():
+            if args.reanalyze or not default_csv(v).exists() or not poses_path(default_csv(v)).exists():
                 todo[v] = keyframe_times(v)
     prog = Progress(sum(len(t) for t in todo.values()), len(args.videos))
     REP.event("plan", videos=[str(v) for v in args.videos], to_analyze=[str(v) for v in todo],
               keyframes_total=prog.total, params=asdict(p), expected=[f"{a}:{b}" for a, b in expected],
               title=title)
 
+    one_set_per_video = bool(expected) and len(expected) == len(args.videos)
+    if one_set_per_video:
+        print(f"{len(expected)} set scores for {len(args.videos)} videos: every video is one set", file=sys.stderr)
     set_no = 1
     for k, v in enumerate(args.videos, 1):
         csv_path = default_csv(v)
         if v in todo:
+            # with a learned detector the live count would come from the rule: leave it out
             analyze(v, load_zones(args.zones), args.model, csv_path, args.width, args.device, args.hwaccel,
-                    prog, live, set_no - 1, k, todo[v])
+                    prog, None if p.detector else live, set_no - 1, k, todo[v])
         if not csv_path.exists():
             sys.exit(f"{csv_path} missing, run 'analyze' first")
-        vplans = plan_video(v, csv_path, p)
+        vplans = plan_video(v, csv_path, p, one_set_per_video)
+        if k == len(args.videos) and vplans and not args.trim_end:
+            # after the last rally everything stays in, e.g. the handshake
+            segs = vplans[-1].segments
+            segs[-1] = (segs[-1][0], probe_video(v)[2])
         print_segments(v, [sp.segments for sp in vplans], p, probe_video(v)[2], set_no)
         for sp in vplans:
             REP.event("set", **set_info(set_no, sp, expected, live))

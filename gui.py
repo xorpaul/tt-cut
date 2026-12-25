@@ -9,18 +9,41 @@ output. Settings are remembered in ~/.ttcut_gui.json.
 """
 from __future__ import annotations
 
+import base64
+import html as html_mod
+import importlib.util
 import json
 import os
 import queue
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
 SETTINGS = Path.home() / ".ttcut_gui.json"
+LEAGUE_CACHE = Path.home() / ".ttcut_league_cache.json"
+DEFAULT_LEAGUE_URL = ("https://www.mytischtennis.de/click-tt/TTBW/26--27/ligen/Erwachsene_Bezirksoberliga_/"
+                      "gruppe/531217/tabelle/gesamt")
+NO_WINDOW = {"creationflags": 0x08000000} if os.name == "nt" else {}   # CREATE_NO_WINDOW
+
+# Emoji only on Windows: Tk on Linux can crash on colour emoji fonts.
+_ICONS = os.name == "nt"
+DEVICE_LABELS = {
+    "auto": "🔄 auto" if _ICONS else "auto",
+    "cpu": "🖥️ cpu" if _ICONS else "cpu",
+    "cuda:0": ("🎮 " if _ICONS else "") + "cuda:0 (GPU)",
+    "cuda:1": ("🎮 " if _ICONS else "") + "cuda:1 (GPU)",
+}
+# Python module -> pip package, for the check at start
+REQUIRED = {"ultralytics": "ultralytics", "torch": "torch", "cv2": "opencv-python-headless",
+            "numpy": "numpy", "PIL": "pillow"}
 
 MATCH_TYPES = {
     "league": "Rundenspiel (click-tt Spielbericht)",
@@ -56,7 +79,13 @@ DEFAULTS = {
     "set_gap": "40",
     "reanalyze": False,
     "zones": str(APP_DIR / "zones.json"),
+    "detector": "",
     "keep_clips": False,
+    "detector_padding": False,
+    "keep_end": True,
+    "dark_mode": False,
+    "ffmpeg_dir": "",
+    "league_url": DEFAULT_LEAGUE_URL,
 }
 
 
@@ -67,6 +96,163 @@ DEFAULTS = {
 def title_for(cfg: dict) -> str:
     parts = [cfg.get("event", "").strip(), cfg.get("game", "").strip()]
     return ": ".join(p for p in parts if p)
+
+
+def device_label(raw: str) -> str:
+    return DEVICE_LABELS.get(raw, raw)
+
+
+def device_raw(label: str) -> str:
+    """The value for --device from what the combobox shows."""
+    raw = next((raw for raw, lab in DEVICE_LABELS.items() if lab == label), None)
+    if raw:
+        return raw
+    m = re.search(r"\b(auto|cpu|mps|cuda(?::\d+)?)\b", label)   # label from another platform
+    return m.group(1) if m else label.strip()
+
+
+def find_ffmpeg_dir(custom: str = "") -> str:
+    """Folder with ffmpeg to put in front of PATH: the chosen one; else, if
+    ffmpeg is not on PATH, a winget installation (Windows). '' = nothing to add."""
+    if custom.strip():
+        return custom.strip()
+    if shutil.which("ffmpeg"):
+        return ""
+    if os.name == "nt":
+        links = Path.home() / "AppData/Local/Microsoft/WinGet/Links"
+        if (links / "ffmpeg.exe").is_file():
+            return str(links)
+        pkgs = Path.home() / "AppData/Local/Microsoft/WinGet/Packages"
+        if pkgs.is_dir():
+            for exe in pkgs.glob("Gyan.FFmpeg*/**/bin/ffmpeg.exe"):
+                return str(exe.parent)
+    return ""
+
+
+def use_ffmpeg_dir(custom: str = "") -> str:
+    """Put the ffmpeg folder in front of PATH of this process; ttcut.py and
+    ffmpeg started from here inherit it."""
+    d = find_ffmpeg_dir(custom)
+    if d and d not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+    return d
+
+
+def missing_packages() -> list[str]:
+    return [pkg for mod, pkg in REQUIRED.items() if importlib.util.find_spec(mod) is None]
+
+
+def app_version() -> str:
+    try:
+        out = subprocess.run(["git", "describe", "--always", "--dirty", "--tags"], cwd=APP_DIR,
+                             capture_output=True, text=True, timeout=5, **NO_WINDOW)
+        return out.stdout.strip() if out.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def video_duration(path: str) -> float:
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                          "-of", "default=noprint_wrappers=1:nokey=1", path],
+                         capture_output=True, text=True, timeout=20, **NO_WINDOW)
+    return float(out.stdout.strip())
+
+
+def grab_png(path: str, sec: float, width: int) -> bytes:
+    """One frame as PNG, `width` pixels wide (fast seek to the keyframe before)."""
+    out = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", f"{sec:.2f}", "-i", path,
+                          "-frames:v", "1", "-vf", f"scale={width}:-2", "-f", "image2pipe", "-vcodec", "png", "-"],
+                         capture_output=True, timeout=30, **NO_WINDOW)
+    if out.returncode or not out.stdout:
+        raise RuntimeError(out.stderr.decode(errors="replace").strip() or f"ffmpeg code {out.returncode}")
+    return out.stdout
+
+
+# ---- click-tt league schedule (Spielplan) ----
+
+def schedule_url(url: str) -> str:
+    """Spielplan of a click-tt group from any page of it (Tabelle, Spielplan, ...)."""
+    url = url.strip().split("#")[0].split("?")[0]
+    m = re.match(r"(.*?/gruppe/\d+)", url)
+    return m.group(1) + "/spielplan/gesamt" if m else url
+
+
+def _cell_text(fragment: str) -> str:
+    return re.sub(r"\s+", " ", html_mod.unescape(re.sub(r"<[^>]+>", " ", fragment))).strip()
+
+
+def parse_schedule(page: str, base: str = "https://www.mytischtennis.de") -> list[dict]:
+    """Played matches of a Spielplan page: date, home, away, score, report URL."""
+    out, seen, date = [], set(), ""
+    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", page, flags=re.S | re.I):
+        cells = re.findall(r"<td[^>]*>(.*?)</td>", row, flags=re.S | re.I)
+        if not cells:
+            continue
+        first = _cell_text(cells[0])
+        if re.search(r"\d{1,2}\.\d{1,2}\.\d{2,4}", first):
+            date = first                       # empty date cell: same day as the row before
+        rep = re.search(r'href="([^"]*/spielbericht/[^"]*)"[^>]*>(.*?)</a>', row, flags=re.S | re.I)
+        if not rep:
+            continue                           # not played yet
+        url = html_mod.unescape(rep.group(1))
+        if url.startswith("/"):
+            url = base + url
+        if url in seen:
+            continue
+        seen.add(url)
+        teams = [_cell_text(t) for t in re.findall(r'href="[^"]*/mannschaft/[^"]*"[^>]*>(.*?)</a>', row,
+                                                    flags=re.S | re.I)]
+        teams = [t for t in teams if t and not t.isdigit()]   # the first link is the table rank
+        out.append({"date": date, "home": teams[0] if teams else "", "away": teams[1] if len(teams) > 1 else "",
+                    "score": _cell_text(rep.group(2)), "url": url})
+    return out
+
+
+def league_matches(url: str, force: bool = False, fetch_report=None, workers: int = 6) -> tuple[list[dict], float]:
+    """Played matches of the league with the single games of each report.
+    Cached a day in ~/.ttcut_league_cache.json; reports already in the cache are
+    not fetched again (they do not change), so a refresh only loads new ones."""
+    import urllib.request
+
+    import report
+    fetch_report = fetch_report or report.fetch
+    plan = schedule_url(url)
+    try:
+        cache = json.loads(LEAGUE_CACHE.read_text(encoding="utf-8"))
+        if "leagues" not in cache:
+            cache = {"leagues": {}}
+    except (OSError, ValueError):
+        cache = {"leagues": {}}
+    entry = cache["leagues"].get(plan)
+    now = time.time()
+    if entry and not force and now - entry["timestamp"] < 86400:
+        return entry["matches"], entry["timestamp"]
+
+    req = urllib.request.Request(plan, headers={"User-Agent": "Mozilla/5.0 (ttcut)"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        matches = parse_schedule(r.read().decode("utf-8", errors="replace"))
+    known = {m["url"]: m["games"] for m in (entry or {}).get("matches", []) if m.get("games")}
+
+    def games_of(m: dict) -> None:
+        if m["url"] in known:
+            m["games"] = known[m["url"]]
+            return
+        try:
+            rep = fetch_report(m["url"])
+            m["games"] = [{"label": g.label, "pair": f"{' / '.join(g.home)} – {' / '.join(g.away)}",
+                           "result": "{}:{}".format(*g.sets_won()),
+                           "sets": ", ".join(f"{a}:{b}" for a, b in g.sets)} for g in rep.matches]
+        except Exception:  # noqa: BLE001 - one broken report must not stop the list
+            m["games"] = []
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(games_of, matches))
+    cache["leagues"][plan] = {"timestamp": now, "matches": matches}
+    try:
+        LEAGUE_CACHE.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+    return matches, now
 
 
 def points_lines(text: str) -> list[str]:
@@ -101,6 +287,8 @@ def validate(cfg: dict) -> list[str]:
             errs.append(f"Video nicht gefunden: {v}")
     if not cfg["output"]:
         errs.append("Keine Ausgabedatei angegeben.")
+    if cfg.get("detector") and not Path(cfg["detector"]).is_file():
+        errs.append(f"Erkennungsmodell nicht gefunden: {cfg['detector']}")
     for key in ("max_gap", "min_len", "pre", "post", "set_gap", "scoreboard_width"):
         try:
             float(cfg[key])
@@ -123,9 +311,13 @@ def build_command(cfg: dict, match_file: Path | None, dry_run: bool = False) -> 
     """Arguments for ttcut.py run."""
     args = [sys.executable, "-u", str(APP_DIR / "ttcut.py"), "run", *cfg["videos"],
             "-o", cfg["output"], "--zones", cfg["zones"],
-            "--device", cfg["device"], "--hwaccel", cfg["hwaccel"],
-            "--max-gap", cfg["max_gap"], "--min-len", cfg["min_len"],
-            "--pre", cfg["pre"], "--post", cfg["post"], "--set-gap", cfg["set_gap"]]
+            "--device", cfg["device"], "--hwaccel", cfg["hwaccel"], "--set-gap", cfg["set_gap"]]
+    if cfg.get("detector"):
+        args += ["--detector", cfg["detector"]]       # smoothing comes from the detector
+        if cfg.get("detector_padding"):
+            args += ["--pre", cfg["pre"], "--post", cfg["post"]]
+    else:
+        args += ["--max-gap", cfg["max_gap"], "--min-len", cfg["min_len"], "--pre", cfg["pre"], "--post", cfg["post"]]
     title = title_for(cfg)
     if title:
         args += ["--title", title]
@@ -135,6 +327,8 @@ def build_command(cfg: dict, match_file: Path | None, dry_run: bool = False) -> 
     if cfg["scoreboard"] and match_file:
         args += ["--scoreboard", str(match_file), "--encoder", cfg["encoder"],
                  "--scoreboard-pos", cfg["scoreboard_pos"], "--scoreboard-width", cfg["scoreboard_width"]]
+    if not cfg.get("keep_end", True):
+        args.append("--trim-end")
     if cfg["reanalyze"]:
         args.append("--reanalyze")
     if cfg["keep_clips"]:
@@ -143,6 +337,21 @@ def build_command(cfg: dict, match_file: Path | None, dry_run: bool = False) -> 
         args.append("--dry-run")
     args.append("--events")
     return args
+
+
+def learn_commands(cfg: dict, edit: str, out: Path) -> list[list[str]]:
+    """Hand-cut video of the first set(s) -> labels -> analysis -> detector.
+    The set scores (if given) also tune the smoothing on the other videos."""
+    tt = [sys.executable, "-u", str(APP_DIR / "ttcut.py")]
+    hw = ["--device", cfg["device"], "--hwaccel", cfg["hwaccel"]]
+    scores = match_dict(cfg)["set_scores"]
+    learn = [*tt, "learn", *cfg["videos"], "--zones", cfg["zones"], "-o", str(out), "--set-gap", cfg["set_gap"]]
+    if scores:
+        learn += ["--expect", ",".join(scores)]
+    return [[*tt, "from-edit", edit, *cfg["videos"], "--no-score", "--force"],
+            [*tt, "run", *cfg["videos"], "-o", cfg["output"], "--zones", cfg["zones"], *hw, "--dry-run",
+             "--no-debug-log", "--events"],
+            learn]
 
 
 EVENT_PREFIX = "@TTCUT "
@@ -324,34 +533,57 @@ def main() -> None:
     import report
 
     cfg = load_settings()
+    use_ffmpeg_dir(cfg.get("ffmpeg_dir", ""))
     root = tk.Tk()
-    root.title("ttcut – Tischtennis-Ballwechsel schneiden")
-    root.geometry("1100x900")
+    version = app_version()
+    root.title("ttcut – Tischtennis-Ballwechsel schneiden" + (f" ({version})" if version else ""))
+    root.geometry("1200x950")
 
     v = {k: (tk.BooleanVar(value=val) if isinstance(val, bool) else tk.StringVar(value=str(val)))
          for k, val in cfg.items() if k not in ("videos", "points")}
-    state = {"proc": None, "report": None, "matches": []}
+    v["device"].set(device_label(cfg["device"]))
+    state = {"proc": None, "report": None, "matches": [], "after": None, "cancel": False, "pick": None}
     q: queue.Queue = queue.Queue()
 
     def current() -> dict:
         c = {k: var.get() for k, var in v.items()}
+        c["device"] = device_raw(c["device"])
         c["videos"] = list(videos.get(0, "end"))
         c["points"] = points.get("1.0", "end")
         return c
+
+    # ---- top bar: ffmpeg folder, dark mode
+    topbar = ttk.Frame(root, padding=(6, 4, 6, 0))
+    topbar.pack(side="top", fill="x")
+    ttk.Label(topbar, text="FFmpeg-Ordner:").pack(side="left")
+    ttk.Entry(topbar, textvariable=v["ffmpeg_dir"], width=40).pack(side="left", padx=(4, 2))
+    ttk.Button(topbar, text="…", width=3, command=lambda: v["ffmpeg_dir"].set(
+        filedialog.askdirectory(title="Ordner mit ffmpeg.exe und ffprobe.exe") or v["ffmpeg_dir"].get())
+    ).pack(side="left")
+    ttk.Label(topbar, text="leer = aus PATH bzw. winget", foreground="gray").pack(side="left", padx=6)
+    dark_btn = ttk.Button(topbar, width=14, command=lambda: toggle_dark())
+    dark_btn.pack(side="right")
+
+    # ---- banner for missing Python packages (only shown when some are missing)
+    req_banner = ttk.Frame(root, padding=(6, 4))
+    req_lbl = ttk.Label(req_banner, text="", foreground="#c00000")
+    req_lbl.pack(side="left", fill="x", expand=True)
+    req_btn = ttk.Button(req_banner, text="Pakete jetzt installieren", command=lambda: install_packages())
+    req_btn.pack(side="right")
 
     # ---- layout: left settings, right log
     paned = ttk.PanedWindow(root, orient="horizontal")
     paned.pack(fill="both", expand=True)
     left = ttk.Frame(paned, padding=6)
     right = ttk.Frame(paned, padding=6)
-    paned.add(left, weight=3)
-    paned.add(right, weight=2)
+    paned.add(left, weight=2)
+    paned.add(right, weight=3)
 
     # videos
     fv = ttk.LabelFrame(left, text="Videos (in Aufnahme-Reihenfolge)", padding=6)
     fv.pack(fill="x")
     videos = tk.Listbox(fv, height=5, selectmode="extended")
-    videos.grid(row=0, column=0, rowspan=4, sticky="nsew")
+    videos.grid(row=0, column=0, rowspan=5, sticky="nsew")
     fv.columnconfigure(0, weight=1)
     for p in cfg["videos"]:
         videos.insert("end", p)
@@ -383,9 +615,11 @@ def main() -> None:
     ttk.Button(fv, text="Entfernen", command=remove_videos).grid(row=1, column=1, sticky="ew", padx=4)
     ttk.Button(fv, text="▲", command=lambda: move(-1)).grid(row=2, column=1, sticky="ew", padx=4)
     ttk.Button(fv, text="▼", command=lambda: move(1)).grid(row=3, column=1, sticky="ew", padx=4)
+    ttk.Button(fv, text="Vorschau", command=lambda: preview_videos()).grid(row=4, column=1, sticky="ew", padx=4)
+    videos.bind("<Double-Button-1>", lambda _e: preview_videos())
 
     fo = ttk.Frame(fv)
-    fo.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+    fo.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(6, 0))
     ttk.Label(fo, text="Ausgabe:").pack(side="left")
     ttk.Entry(fo, textvariable=v["output"]).pack(side="left", fill="x", expand=True, padx=4)
     ttk.Button(fo, text="…", width=3, command=lambda: v["output"].set(
@@ -400,6 +634,11 @@ def main() -> None:
                         command=lambda: show_type()).grid(row=0, column=i, sticky="w", padx=(0, 10))
 
     league = ttk.Frame(fm)
+    ttk.Label(league, text="Liga (click-tt):").grid(row=4, column=0, sticky="w", pady=(4, 0))
+    ttk.Entry(league, textvariable=v["league_url"]).grid(row=4, column=1, columnspan=2, sticky="ew", padx=4,
+                                                         pady=(4, 0))
+    ttk.Button(league, text="Runde durchsuchen…", command=lambda: league_browser()).grid(
+        row=4, column=3, sticky="w", pady=(4, 0))
     ttk.Label(league, text="Spielbericht-URL:").grid(row=0, column=0, sticky="w")
     ttk.Entry(league, textvariable=v["report_url"]).grid(row=0, column=1, columnspan=3, sticky="ew", padx=4)
     ttk.Label(league, text="Spieler (Filter):").grid(row=1, column=0, sticky="w")
@@ -465,10 +704,15 @@ def main() -> None:
         if not ms:
             ms = rep.matches
             log(f"Kein Spiel mit '{flt}' gefunden, zeige alle.")
+        pick, state["pick"] = state["pick"], None
+        if pick and not any(m.label == pick for m in ms):
+            ms = rep.matches             # the game chosen in the league browser is not in the filter
         state["matches"] = ms
         match_box["values"] = [m.describe() for m in ms]
-        # preselect: the doubles if there is one (videos of doubles), else the first
-        idx = next((i for i, m in enumerate(ms) if m.doubles), 0)
+        # preselect: the game from the league browser, else the doubles if there is one, else the first
+        idx = next((i for i, m in enumerate(ms) if m.label == pick), None) if pick else None
+        if idx is None:
+            idx = next((i for i, m in enumerate(ms) if m.doubles), 0)
         match_box.current(idx)
         log(f"{rep.date} {rep.league}: {rep.home_team} - {rep.away_team}, {len(rep.matches)} Spiele")
         apply_match()
@@ -516,7 +760,7 @@ def main() -> None:
     fh = ttk.LabelFrame(left, text="Hardware", padding=6)
     fh.pack(fill="x", pady=6)
     ttk.Label(fh, text="Erkennung:").grid(row=0, column=0, sticky="w")
-    ttk.Combobox(fh, textvariable=v["device"], values=["auto", "cpu", "cuda:0", "cuda:1"], width=8).grid(
+    ttk.Combobox(fh, textvariable=v["device"], values=list(DEVICE_LABELS.values()), width=16).grid(
         row=0, column=1, sticky="w", padx=4)
     ttk.Label(fh, text="Dekodierung:").grid(row=0, column=2, sticky="w")
     ttk.Combobox(fh, textvariable=v["hwaccel"], values=["none", "cuda", "d3d11va", "auto"], width=8).grid(
@@ -527,6 +771,7 @@ def main() -> None:
 
     def gpu_detect():
         log("Suche GPU …")
+        use_ffmpeg_dir(v["ffmpeg_dir"].get())
 
         def work():
             q.put(("gpu", detect_gpu()))
@@ -543,7 +788,26 @@ def main() -> None:
     ttk.Checkbutton(fa, text="neu analysieren", variable=v["reanalyze"]).grid(row=1, column=4, sticky="w")
     ttk.Checkbutton(fa, text="Teilclips behalten", variable=v["keep_clips"]).grid(row=1, column=5, sticky="w")
     ttk.Label(fa, text="Zonen:").grid(row=2, column=0, sticky="w")
-    ttk.Entry(fa, textvariable=v["zones"]).grid(row=2, column=1, columnspan=5, sticky="ew", padx=4)
+    ttk.Entry(fa, textvariable=v["zones"]).grid(row=2, column=1, columnspan=4, sticky="ew", padx=4)
+    ttk.Button(fa, text="…", width=3, command=lambda: v["zones"].set(
+        filedialog.askopenfilename(title="Zonendatei", initialdir=str(APP_DIR), filetypes=[("JSON", "*.json")])
+        or v["zones"].get())).grid(row=2, column=5, sticky="w")
+    ttk.Label(fa, text="Erkennungsmodell:").grid(row=3, column=0, sticky="w")
+    ttk.Entry(fa, textvariable=v["detector"]).grid(row=3, column=1, columnspan=4, sticky="ew", padx=4)
+    ttk.Button(fa, text="…", width=3, command=lambda: v["detector"].set(
+        filedialog.askopenfilename(title="Erkennungsmodell", initialdir=str(APP_DIR), filetypes=[("JSON", "*.json")])
+        or v["detector"].get())).grid(row=3, column=5, sticky="w")
+    ttk.Button(fa, text="Aus Handschnitt lernen…", command=lambda: learn_from_edit()).grid(
+        row=4, column=1, columnspan=2, sticky="w", padx=4, pady=(4, 0))
+    ttk.Button(fa, text="Zonen zeigen", command=lambda: preview_zones()).grid(
+        row=4, column=3, columnspan=2, sticky="w", padx=4, pady=(4, 0))
+    ttk.Label(fa, text="Modell leer = Regel aus der Zonendatei; mit Modell gelten dessen Zonen und "
+                       "Glättungswerte", foreground="gray").grid(row=5, column=1, columnspan=5, sticky="w")
+    ttk.Checkbutton(fa, text="Puffer oben auch mit Modell verwenden", variable=v["detector_padding"]).grid(
+        row=6, column=1, columnspan=2, sticky="w", padx=4)
+    ttk.Checkbutton(fa, text="Nach dem letzten Ballwechsel alles behalten (Handschlag)", variable=v["keep_end"]).grid(
+        row=6, column=3, columnspan=3, sticky="w", padx=4)
+    fa.columnconfigure(4, weight=1)
 
     # actions
     fb = ttk.Frame(left)
@@ -571,7 +835,7 @@ def main() -> None:
     pct_step.grid(row=1, column=2)
     status = ttk.Label(fp, text="bereit", anchor="w")
     status.grid(row=2, column=0, columnspan=3, sticky="ew")
-    metrics = ttk.Label(fp, text="", anchor="w", foreground="gray25")
+    metrics = ttk.Label(fp, text="", anchor="w", style="Muted.TLabel")
     metrics.grid(row=3, column=0, columnspan=3, sticky="ew")
     live = ttk.Label(fp, text="", anchor="w", font=("Segoe UI", 11, "bold"))
     live.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(4, 0))
@@ -668,50 +932,94 @@ def main() -> None:
             match_file = Path(c["output"]).with_suffix(".match.json")
             match_file.write_text(json.dumps(match_dict(c), indent=2, ensure_ascii=False), encoding="utf-8")
             log(f"Match-Datei: {match_file}")
-        cmd = build_command(c, match_file, dry_run)
-        log("> " + subprocess.list2cmdline(cmd[2:]))
+        launch([build_command(c, match_file, dry_run)], ProgressModel(c["scoreboard"], dry_run))
+
+    def launch(cmds: list[list[str]], model, after=None):
+        """Run the commands one after the other; stop at the first error.
+        `after` is called in the GUI thread when all of them succeeded."""
         kw = {"cwd": APP_DIR, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
         if os.name == "nt":
             kw["creationflags"] = 0x08000000 | 0x00000200   # no window, new process group
         else:
             kw["start_new_session"] = True
+        use_ffmpeg_dir(v["ffmpeg_dir"].get())
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
-        try:
-            proc = subprocess.Popen(cmd, env=env, **kw)
-        except OSError as e:
-            messagebox.showerror("Start fehlgeschlagen", str(e))
-            return
-        state["proc"] = proc
-        state["model"] = ProgressModel(c["scoreboard"], dry_run)
+        state["model"] = model
+        state["after"] = after
+        state["cancel"] = False
         table.delete(*table.get_children())
         show_progress()
         set_running(True)
         status.configure(text="läuft …")
 
         def reader():
-            buf = b""
-            while True:
-                ch = proc.stdout.read(1)
-                if not ch:
+            rc = 0
+            for cmd in cmds:
+                if state["cancel"]:
+                    rc = -1
                     break
-                if ch in (b"\n", b"\r"):
-                    text = buf.decode("utf-8", errors="replace")
-                    buf = b""
-                    if text.startswith(EVENT_PREFIX):
-                        try:
-                            q.put(("event", json.loads(text[len(EVENT_PREFIX):])))
-                        except ValueError:
-                            q.put(("line", text))
-                    elif text.strip():
-                        q.put(("line" if ch == b"\n" else "progress", text))
-                else:
-                    buf += ch
-            if buf.strip():
-                q.put(("line", buf.decode("utf-8", errors="replace")))
-            q.put(("done", proc.wait()))
+                q.put(("line", "> " + subprocess.list2cmdline(cmd[2:])))
+                try:
+                    proc = subprocess.Popen(cmd, env=env, **kw)
+                except OSError as e:
+                    q.put(("error", f"Start fehlgeschlagen: {e}"))
+                    rc = -1
+                    break
+                state["proc"] = proc
+                buf = b""
+                while True:
+                    ch = proc.stdout.read(1)
+                    if not ch:
+                        break
+                    if ch in (b"\n", b"\r"):
+                        text = buf.decode("utf-8", errors="replace")
+                        buf = b""
+                        if text.startswith(EVENT_PREFIX):
+                            try:
+                                q.put(("event", json.loads(text[len(EVENT_PREFIX):])))
+                            except ValueError:
+                                q.put(("line", text))
+                        elif text.strip():
+                            q.put(("line" if ch == b"\n" else "progress", text))
+                    else:
+                        buf += ch
+                if buf.strip():
+                    q.put(("line", buf.decode("utf-8", errors="replace")))
+                rc = proc.wait()
+                if rc:
+                    break
+            q.put(("done", rc))
         threading.Thread(target=reader, daemon=True).start()
 
+    def learn_from_edit():
+        c = current()
+        errs = [e for e in validate(c) if not e.startswith("Erkennungsmodell")]
+        if errs:
+            messagebox.showerror("Eingaben prüfen", "\n".join(errs))
+            return
+        edit = filedialog.askopenfilename(
+            title="Von Hand geschnittenes Video (z. B. der erste Satz) wählen",
+            filetypes=[("Videos", "*.mp4 *.MP4 *.mkv *.mov *.MOV"), ("Alle", "*.*")])
+        if not edit:
+            return
+        out = Path(c["videos"][0]).with_name("detector.json")
+        if not messagebox.askokcancel(
+                "Aus Handschnitt lernen",
+                f"Der Handschnitt wird den Videos in der Liste zugeordnet (Labels *.truth.csv), die Videos werden "
+                f"analysiert (falls nötig) und ein Erkennungsmodell gelernt:\n\n{out}\n\n"
+                "Satzergebnisse aus dem Feld oben stimmen die Glättung zusätzlich auf die anderen Sätze ab. "
+                "Das Modell gilt für diese Kameraposition."):
+            return
+        c["detector"] = ""
+        save_settings(c)
+
+        def done():
+            v["detector"].set(str(out))
+            log(f"Erkennungsmodell gesetzt: {out}")
+        launch(learn_commands(c, edit, out), ProgressModel(False, True), done)
+
     def stop():
+        state["cancel"] = True
         proc = state["proc"]
         if not proc or proc.poll() is not None:
             return
@@ -750,6 +1058,9 @@ def main() -> None:
                         log(f"Debug-Logs: {data['log_human']}  |  {data['log_json']}")
                 elif kind == "done":
                     state["proc"] = None
+                    if data == 0 and state.get("after"):
+                        state["after"]()
+                    state["after"] = None
                     set_running(False)
                     if state["model"]:
                         show_progress()
@@ -758,10 +1069,12 @@ def main() -> None:
                     log(f"--- fertig (Code {data}) ---")
                 elif kind == "report":
                     show_report(data)
+                elif kind == "call":
+                    data()
                 elif kind == "gpu":
                     for line in data["info"]:
                         log(line)
-                    v["device"].set(data["device"])
+                    v["device"].set(device_label(data["device"]))
                     v["hwaccel"].set(data["hwaccel"])
                     v["encoder"].set(data["encoder"])
                 elif kind == "error":
@@ -781,6 +1094,289 @@ def main() -> None:
             return True
         return False
 
+    # ---- video preview: three frames per video
+    def preview_videos():
+        vids = list(videos.get(0, "end"))
+        if not vids:
+            messagebox.showinfo("Vorschau", "Keine Videos in der Liste.")
+            return
+        use_ffmpeg_dir(v["ffmpeg_dir"].get())
+        sel = videos.curselection()
+        pos = [sel[0] if sel else 0]
+        win = tk.Toplevel(root)
+        win.title("Video-Vorschau")
+        win.configure(bg=colors()["bg"])
+        nav = ttk.Frame(win, padding=8)
+        nav.pack(fill="x")
+        prev_btn = ttk.Button(nav, text="◀ Vorheriges", command=lambda: show(pos[0] - 1))
+        prev_btn.pack(side="left")
+        title = ttk.Label(nav, text="", font=("", 10, "bold"))
+        title.pack(side="left", expand=True)
+        next_btn = ttk.Button(nav, text="Nächstes ▶", command=lambda: show(pos[0] + 1))
+        next_btn.pack(side="right")
+        box = ttk.Frame(win, padding=(8, 0, 8, 8))
+        box.pack(fill="both", expand=True)
+        slots = []
+        for col in range(3):
+            cell = ttk.Frame(box, padding=4)
+            cell.grid(row=0, column=col, sticky="n")
+            ts = ttk.Label(cell, text="")
+            ts.pack()
+            img = ttk.Label(cell)
+            img.pack(pady=4)
+            slots.append((ts, img))
+        win.photos = []          # keep the images alive
+        gen = [0]
+
+        def show(i: int):
+            pos[0] = i
+            gen[0] += 1
+            g = gen[0]
+            path = vids[i]
+            title.configure(text=f"({i + 1}/{len(vids)})  {Path(path).name}")
+            prev_btn.configure(state="normal" if i > 0 else "disabled")
+            next_btn.configure(state="normal" if i + 1 < len(vids) else "disabled")
+            win.photos.clear()
+            for ts, img in slots:
+                ts.configure(text="lade …")
+                img.configure(image="")
+
+            def work():
+                try:
+                    dur = video_duration(path)
+                    fracs = (0.35, 0.5, 0.65)
+                    with ThreadPoolExecutor(max_workers=3) as pool:
+                        pngs = list(pool.map(lambda f: grab_png(path, dur * f, 380), fracs))
+                    res = [(f"{fmt_eta(dur * f)} ({f:.0%})", png) for f, png in zip(fracs, pngs)]
+                except Exception as e:  # noqa: BLE001
+                    res = [(f"Fehler: {e}", None)] * 3
+
+                def apply():
+                    if not win.winfo_exists() or g != gen[0]:
+                        return
+                    for (ts, img), (text, png) in zip(slots, res):
+                        ts.configure(text=text)
+                        if png:
+                            photo = tk.PhotoImage(data=base64.b64encode(png).decode("ascii"))
+                            win.photos.append(photo)
+                            img.configure(image=photo)
+                q.put(("call", apply))
+            threading.Thread(target=work, daemon=True).start()
+        show(pos[0])
+
+    # ---- zones (and the detector's zones) with the pose model on one frame
+    def preview_zones():
+        vids = list(videos.get(0, "end"))
+        if not vids:
+            messagebox.showinfo("Zonen zeigen", "Bitte zuerst ein Video hinzufügen.")
+            return
+        sel = videos.curselection()
+        vid = vids[sel[0] if sel else 0]
+        use_ffmpeg_dir(v["ffmpeg_dir"].get())
+        out = Path(tempfile.gettempdir()) / "ttcut_zones_preview.png"
+        cmd = [sys.executable, str(APP_DIR / "ttcut.py"), "preview", vid, "--zones", v["zones"].get(),
+               "--model", "yolov8n-pose.pt", "-o", str(out)]
+        detector = v["detector"].get().strip()
+        if detector:
+            cmd += ["--detector", detector]
+        log(f"Zonen-Vorschau für {Path(vid).name} (Mitte des Videos, mit Posen) …")
+
+        def work():
+            r = subprocess.run(cmd, cwd=APP_DIR, capture_output=True, text=True, **NO_WINDOW)
+            if r.returncode or not out.is_file():
+                q.put(("line", f"Zonen-Vorschau fehlgeschlagen (Code {r.returncode}): {(r.stderr or r.stdout).strip()}"))
+                return
+
+            def show():
+                win = tk.Toplevel(root)
+                win.title(f"Zonen – {Path(vid).name}" + (f" – {Path(detector).name}" if detector else ""))
+                win.configure(bg=colors()["bg"])
+                win.photo = tk.PhotoImage(file=str(out))
+                ttk.Label(win, image=win.photo).pack(padx=6, pady=6)
+                ttk.Label(win, text="Bild aus der Videomitte. Fußpunkt rot = Bereitschaftsstellung (Knie gebeugt), Zahl = "
+                                    "Kniewinkel, Kopfzeile = Urteil der Regel. Mit Modell: dessen Zonen", foreground="gray").pack(pady=(0, 6))
+            q.put(("call", show))
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---- league browser: all played games of the league, searchable
+    def league_browser():
+        win = tk.Toplevel(root)
+        win.title("Runde durchsuchen – click-tt Spielplan")
+        win.geometry("1000x600")
+        win.configure(bg=colors()["bg"])
+        top = ttk.Frame(win, padding=8)
+        top.pack(fill="x")
+        ttk.Label(top, text="Suche (Verein, Spieler, Datum):").pack(side="left")
+        needle = tk.StringVar(value=v["player_filter"].get())
+        entry = ttk.Entry(top, textvariable=needle, width=30)
+        entry.pack(side="left", padx=6, fill="x", expand=True)
+        info = ttk.Label(top, text="lade …")
+        info.pack(side="left", padx=8)
+        refresh = ttk.Button(top, text="Aktualisieren", command=lambda: load(True))
+        refresh.pack(side="right")
+        cols = (("date", "Datum", 110), ("match", "Begegnung", 270), ("game", "Spiel", 60),
+                ("pair", "Spieler", 330), ("result", "Sätze", 50), ("sets", "Satzergebnisse", 170))
+        tree = ttk.Treeview(win, columns=[c[0] for c in cols], show="headings", selectmode="browse")
+        for key, label, w in cols:
+            tree.heading(key, text=label)
+            tree.column(key, width=w, stretch=key in ("match", "pair"))
+        tree.pack(fill="both", expand=True, padx=8)
+        bot = ttk.Frame(win, padding=8)
+        bot.pack(fill="x")
+        ttk.Label(bot, text="Doppelklick oder „Übernehmen“ lädt den Spielbericht und wählt das Spiel.",
+                  foreground="gray").pack(side="left")
+        ttk.Button(bot, text="Übernehmen", command=lambda: pick()).pack(side="right")
+        rows: dict[str, tuple[str, str]] = {}
+        data: list[dict] = []
+
+        def render(*_):
+            words = needle.get().casefold().split()
+            tree.delete(*tree.get_children())
+            rows.clear()
+            for m in reversed(data):         # newest first
+                team = f"{m['home']} – {m['away']}  {m['score']}"
+                for g in m.get("games") or [{"label": "", "pair": "(keine Einzelergebnisse im Spielbericht)", "result": "",
+                                             "sets": ""}]:
+                    hay = f"{m['date']} {team} {g['label']} {g['pair']}".casefold()
+                    if all(w in hay for w in words):
+                        iid = tree.insert("", "end", values=(m["date"], team, g["label"], g["pair"],
+                                                             g["result"], g["sets"]))
+                        rows[iid] = (m["url"], g["label"])
+
+        def load(force: bool):
+            refresh.configure(state="disabled")
+            info.configure(text="lade Spielplan und Spielberichte …")
+            url = v["league_url"].get().strip() or DEFAULT_LEAGUE_URL
+
+            def work():
+                try:
+                    ms, ts = league_matches(url, force=force)
+                    err = None
+                except Exception as e:  # noqa: BLE001
+                    ms, ts, err = [], 0.0, e
+
+                def done():
+                    if not win.winfo_exists():
+                        return
+                    refresh.configure(state="normal")
+                    if err:
+                        info.configure(text=f"Fehler: {err}")
+                        return
+                    data[:] = ms
+                    age = int((time.time() - ts) / 60)
+                    info.configure(text=f"{len(ms)} Begegnungen, Stand "
+                                        f"{'gerade eben' if age < 1 else f'vor {age} min' if age < 60 else f'vor {age // 60} h'}")
+                    render()
+                q.put(("call", done))
+            threading.Thread(target=work, daemon=True).start()
+
+        def pick(_e=None):
+            sel = tree.selection()
+            if not sel or sel[0] not in rows:
+                return
+            url, label = rows[sel[0]]
+            win.destroy()
+            v["match_type"].set("league")
+            show_type()
+            v["report_url"].set(url)
+            state["pick"] = label or None
+            load_report()
+
+        needle.trace_add("write", render)
+        tree.bind("<Double-Button-1>", pick)
+        entry.focus_set()
+        load(False)
+
+    # ---- missing Python packages
+    def check_packages():
+        missing = missing_packages()
+        if missing:
+            req_lbl.configure(text=f"Fehlende Python-Pakete: {', '.join(missing)}")
+            req_banner.pack(side="top", fill="x", before=paned)
+            log(f"WARNUNG: fehlende Python-Pakete: {', '.join(missing)} (pip install -r requirements.txt)")
+        else:
+            req_banner.pack_forget()
+        return missing
+
+    def install_packages():
+        if not messagebox.askokcancel(
+                "Pakete installieren",
+                f"pip install -r requirements.txt in\n{sys.executable}\n\nFür die NVIDIA-GPU braucht torch die "
+                "CUDA-Version (siehe README, Abschnitt GPU); pip installiert sonst die CPU-Version."):
+            return
+
+        def done():
+            importlib.invalidate_caches()
+            if not check_packages():
+                log("Alle Pakete installiert.")
+        launch([[sys.executable, "-m", "pip", "install", "-r", str(APP_DIR / "requirements.txt")]],
+               ProgressModel(False, True), done)
+
+    # ---- light / dark theme
+    style = ttk.Style(root)
+    light_theme = style.theme_use()
+    light_tk = {w: {k: w.cget(k) for k in ("bg", "fg", "selectbackground", "selectforeground",
+                                           "highlightbackground", "highlightcolor")}
+                for w in (videos, points, logbox)}
+    for w in (points, logbox):
+        light_tk[w]["insertbackground"] = w.cget("insertbackground")
+    light_root_bg = root.cget("bg")
+
+    def colors() -> dict:
+        if v["dark_mode"].get():
+            return {"bg": "#1e1e1e", "surface": "#252526", "input": "#2d2d30", "fg": "#e0e0e0",
+                    "muted": "#a0a0a0", "border": "#3c3c3c", "accent": "#0e639c",
+                    "bad": "#f48771", "ok": "#89d185", "run": "#6cb6ff"}
+        return {"bg": light_root_bg, "muted": "gray25", "bad": "#b00000", "ok": "#006000", "run": "#0050a0"}
+
+    def apply_theme():
+        c = colors()
+        if v["dark_mode"].get():
+            style.theme_use("clam")
+            bg, surface, inp, fg, border, accent = (c[k] for k in ("bg", "surface", "input", "fg", "border",
+                                                                    "accent"))
+            style.configure(".", background=bg, foreground=fg, bordercolor=border, darkcolor=bg,
+                            lightcolor=surface, troughcolor=surface, fieldbackground=inp,
+                            selectbackground=accent, selectforeground="#ffffff", insertcolor=fg)
+            style.configure("TButton", background=surface)
+            style.map("TButton", background=[("disabled", bg), ("pressed", accent), ("active", "#3e3e42")],
+                      foreground=[("disabled", "#6e6e6e")])
+            for w in ("TCheckbutton", "TRadiobutton"):
+                style.configure(w, indicatorbackground=inp, indicatorforeground=fg)
+                style.map(w, background=[("active", bg)])
+            style.map("TCombobox", fieldbackground=[("readonly", inp)], foreground=[("readonly", fg)],
+                      selectbackground=[("readonly", inp)])
+            style.configure("TProgressbar", background=accent)
+            style.configure("Treeview", background=inp, fieldbackground=inp, foreground=fg)
+            style.configure("Treeview.Heading", background=surface, foreground=fg)
+            style.map("Treeview", background=[("selected", accent)], foreground=[("selected", "#ffffff")])
+            for w in (videos, points, logbox):
+                w.configure(bg=inp, fg=fg, selectbackground=accent, selectforeground="#ffffff",
+                            highlightbackground=border, highlightcolor=accent)
+            for w in (points, logbox):
+                w.configure(insertbackground=fg)
+            root.configure(bg=bg)
+            dark_btn.configure(text="☀ Hell")
+            req_lbl.configure(foreground="#ff8080")
+        else:
+            style.theme_use(light_theme)
+            for w, opts in light_tk.items():
+                w.configure(**opts)
+            root.configure(bg=light_root_bg)
+            dark_btn.configure(text="🌙 Dunkel" if _ICONS else "Dunkel")
+            req_lbl.configure(foreground="#c00000")
+        # drop-down lists of comboboxes (created when first opened; already opened ones keep their colours)
+        root.option_add("*TCombobox*Listbox.background", c.get("input", "white"))
+        root.option_add("*TCombobox*Listbox.foreground", c.get("fg", "black"))
+        style.configure("Muted.TLabel", foreground=c["muted"])
+        for tag in ("bad", "ok", "run"):
+            table.tag_configure(tag, foreground=c[tag])
+
+    def toggle_dark():
+        v["dark_mode"].set(not v["dark_mode"].get())
+        apply_theme()
+        save_settings(current())
+
     def on_close():
         save_settings(current())
         if state["proc"] and state["proc"].poll() is None:
@@ -789,7 +1385,9 @@ def main() -> None:
             stop()
         root.destroy()
 
+    apply_theme()
     show_type()
+    check_packages()
     root.protocol("WM_DELETE_WINDOW", on_close)
     root.after(100, poll)
     if not SETTINGS.exists():

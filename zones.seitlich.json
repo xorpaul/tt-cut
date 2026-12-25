@@ -1,0 +1,12 @@
+{
+  "_comment": "Kameraposition seitlich hinter dem Tisch vorderer Spieler links mit sichtbaren Fuessen, hinterer Spieler rechts, seine Beine verdeckt der Tisch (Fusspunkt = Unterkante der Box). Die vordere Zone beginnt erst unterhalb der Spieler am Nachbartisch links. Mit 'ttcut.py preview' pruefen.",
+  "sides": {
+    "near": [[0.0, 0.68], [0.62, 0.68], [0.62, 1.0], [0.0, 1.0]],
+    "far": [[0.47, 0.40], [0.86, 0.40], [0.86, 0.74], [0.47, 0.74]]
+  },
+  "ready_sides": "any",
+  "min_ready_per_side": 1,
+  "crouch_knee_angle": 155,
+  "keypoint_conf": 0.4,
+  "person_conf": 0.35
+}
