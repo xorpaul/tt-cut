@@ -1148,7 +1148,12 @@ def review(videos: list[Path], p: Params, zones: dict, training: Path, expected:
             sample_path(training, v).unlink(missing_ok=True)
 
     try:
-        solve = None
+        solve = follow = None
+        if guess and guess.get("ball"):
+            def follow(state: dict[Path, list[tuple]], leave: bool = False, **kw) -> int:
+                import ball
+                played = {v: [r for r in rs if not (len(r) > 2 and r[2])] for v, rs in state.items()}      # without lets
+                return ball.leave(played) or 0 if leave else ball.follow(played, hwaccel, **kw)
         if guess:
             seen: dict = {}                              # jersey colours, looked for once
 
@@ -1167,7 +1172,7 @@ def review(videos: list[Path], p: Params, zones: dict, training: Path, expected:
                         seen[who] = jerseys(g, p, zones)
                     g["colors"] = [seen[who]["top"], seen[who]["bottom"]] if seen[who] else None
                 return g
-        return serve(items, save, hwaccel_args(hwaccel), open_browser, port, find_board, solve, encoder)
+        return serve(items, save, hwaccel_args(hwaccel), open_browser, port, find_board, solve, encoder, follow)
     finally:
         pool.shutdown()
 
@@ -1577,16 +1582,40 @@ def points_from_boards(plans: list[SetPlan], expected: list[tuple[int, int]]) ->
 
 
 def guess_points(plans: list[SetPlan], p: Params, zones: dict, reviewed: set[Path], expected, best_of: int,
-                 first_server: str | None, one_set_per_video: bool, names=("oben", "unten"), quiet: bool = False) -> dict:
-    """The score worked out from serves, changes of ends and poses (points.py)."""
+                 first_server: str | None, one_set_per_video: bool, names=("oben", "unten"), quiet: bool = False, ball: str | None = None) -> dict:
+    """The score worked out from serves, changes of ends, poses and the ball
+    (points.py). ball: how to decode the videos to follow the ball first, None: do not."""
     import points
     parts = [points.Part(pl.video, pl.rallies if pl.video in reviewed else
                          padded_phases(pl.rallies, p, probe_video(pl.video)[2]), pl.video in reviewed) for pl in plans]
+    if ball is not None:
+        follow_ball(parts, ball)
     g = points.guess(parts, p, zones, best_of, expected, first_server, one_set_per_video=one_set_per_video, names=names,
                      log=lambda t: None if quiet else print(t, file=sys.stderr), **points.by_hand({pl.video for pl in plans}))
     if not quiet:
         REP.event("guess", **g)
     return g
+
+
+def follow_ball(parts: list, hwaccel: str) -> None:
+    """Follow the ball in the rallies of the parts (ball.py). Never fails: without it the winners are guessed from the poses."""
+    import ball
+    rallies: dict[Path, list] = {}
+    for q in parts:
+        rallies.setdefault(q.video, []).extend(q.spans)
+
+    def report(share: float, left: float | None) -> None:
+        REP.event("progress", phase="ball", share=round(share, 4), eta_s=left)
+        print(f"\rBall verfolgen: {100 * share:3.0f} %  ETA {fmt_eta(left)}   ", end="", file=sys.stderr)
+
+    try:
+        if ball.follow(rallies, hwaccel, report, left_too=False):
+            print(file=sys.stderr)
+        for v in rallies:
+            d = ball.read_ball(v) or {}
+            REP.event("ball", video=v.name, table=d.get("table"), why=d.get("why"), used=ball.trusted(d or None), rallies=len(d.get("seen", [])), bounces=len(d.get("bounces", [])))
+    except Exception as e:  # noqa: BLE001
+        print(f"\nBall nicht verfolgt: {e}", file=sys.stderr)
 
 
 def jerseys(g: dict, p: Params, zones: dict) -> dict:
@@ -2056,8 +2085,9 @@ def add_scoreboard(ap: argparse.ArgumentParser) -> None:
     g.add_argument("--scoreboard", type=Path, metavar="MATCH.json",
                    help="burn in a scoreboard; the file names the players and who won each rally")
     g.add_argument("--guess-points", action="store_true",
-                   help="work out the score from serves, changes of ends and poses where no scoreboard was read; "
+                   help="work out the score from serves, changes of ends and the ball where no scoreboard was read; "
                         "who won a rally is a guess")
+    g.add_argument("--no-ball", action="store_true", help="with --guess-points: do not follow the ball, which takes a while but tells much better who won a rally")
     g.add_argument("--auto-colors", action="store_true",
                    help="take the jersey colours from the video (singles; needs first_server in the match file)")
     g.add_argument("--encoder", default="libx264",
@@ -2293,6 +2323,7 @@ def main() -> None:
     add_params(rv)
 
     rv.add_argument("--guess-points", action="store_true", help="work out and show the score, winners can be corrected")
+    rv.add_argument("--no-ball", action="store_true", help="with --guess-points: do not follow the ball, which takes a while but tells much better who won a rally")
     rv.add_argument("--first-server", choices=["top", "bottom"], help="who serves first in the first set")
     rv.add_argument("--best-of", type=int, choices=[3, 5, 7], default=5)
 
@@ -2304,6 +2335,8 @@ def main() -> None:
     pt.add_argument("--first-server", choices=["top", "bottom"], help="who serves first in the first set")
     pt.add_argument("--best-of", type=int, choices=[3, 5, 7], default=5)
     pt.add_argument("--json", action="store_true", help="print everything as JSON")
+    pt.add_argument("--no-ball", action="store_true", help="do not follow the ball, which takes a while but tells much better who won a rally")
+    pt.add_argument("--hwaccel", default="none", help="ffmpeg hardware decoding to follow the ball")
     add_params(pt)
 
     im = sub.add_parser("improve", help="train a better detector from all checked videos")
@@ -2393,7 +2426,7 @@ def main() -> None:
         action = review(args.videos, params_from(args), det["zones"] if det else load_zones(args.zones), args.training,
                         parse_set_scores(args.expect) if args.expect else [], args.hwaccel, not args.no_browser,
                         args.port, (args.top, args.bottom), args.find_board, args.need_board,
-                        {"best_of": args.best_of, "first_server": args.first_server} if args.guess_points else None, args.encoder,
+                        {"best_of": args.best_of, "first_server": args.first_server, "ball": not args.no_ball} if args.guess_points else None, args.encoder,
                         (args.top_color, args.bottom_color), args.auto_colors)
         REP.event("review", action=action)
         REP.close()
@@ -2405,7 +2438,8 @@ def main() -> None:
             if rev:
                 reviewed.add(v)
             plans += plan_video(v, need_csv(v, None), p, single, [(s, e) for s, e, let in rev["rallies"] if not let] if rev else None)
-        g = guess_points(plans, p, {} if p.detector else load_zones(args.zones), reviewed, expected, args.best_of, args.first_server, single)
+        g = guess_points(plans, p, {} if p.detector else load_zones(args.zones), reviewed, expected, args.best_of, args.first_server, single,
+                         ball=None if args.no_ball else args.hwaccel)
         if args.json:
             print(json.dumps(g, ensure_ascii=False))
         elif g["sets"] and g["sets"][0]["seq"]:
@@ -2529,7 +2563,8 @@ def cut_or_run(args, default_csv) -> None:
                       file=sys.stderr)
         if problems and args.guess_points:
             g = guess_points(plans, p, {} if p.detector else load_zones(args.zones), reviewed, expected,
-                             match.best_of, match.first_server, one_set_per_video, (match.top, match.bottom))
+                             match.best_of, match.first_server, one_set_per_video, (match.top, match.bottom),
+                             ball=None if args.no_ball else args.hwaccel)
             if g["sets"]:
                 read = {pl.video: (pl, q) for pl, q in zip(plans, sets) if q}    # a scoreboard that was read counts
                 guessed = plans_from_guess(plans, g, p, reviewed)

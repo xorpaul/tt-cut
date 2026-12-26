@@ -147,21 +147,26 @@ Das Einbrennen kodiert das Video neu. Auf der CPU (`libx264`) dauert das in 4K e
 - **Seitenwechsel:** welche Trikots auf welcher Seite stehen, auch im Doppel. Sie teilen das Spiel in Sätze ein. Steht die Kamera in einem späteren Video auf der anderen Seite des Tisches, wird das erkannt. Im Entscheidungssatz wird der Wechsel bei 5 Punkten mit dem Stand verglichen, der ohne ihn berechnet wurde.
 - **Ballwechsel:** ein Block im Schnitt kann mehrere Punkte enthalten, wenn schnell weitergespielt wird. Für den Spielstand teilt ttcut das Spiel an jeder kurzen Pause; ein Modell sagt, ob dort aufgeschlagen wird, die Regeln entscheiden. Der Schnitt selbst ändert sich dadurch nicht. Von Hand geprüfte Ballwechsel bleiben, wie sie sind; stecken in einem Block wahrscheinlich mehrere, steht das in „Schnitt prüfen…“ als Hinweis. Er findet nicht alle, dafür kam bei 284 richtig geteilten Ballwechseln kein falscher.
 - **Aufnahme beginnt mitten im Satz:** ttcut rechnet immer ab 0:0. Stimmt das nicht, in „Schnitt prüfen…“ vor den ersten Ballwechsel gehen und den Stand mit + und − eintragen.
-- **Gewinner:** wer einen Ballwechsel gewonnen hat, ist nur geschätzt (Haltung nach dem Ballwechsel), richtig in etwa zwei von drei Fällen. Ohne Satzergebnisse ist auch geraten, wer die Sätze gewonnen hat. Deshalb den Spielbericht laden oder `--expect` angeben. Mit Ergebnis richtet sich die Zahl der Punkte vor allem danach; sieht es im Video deutlich anders aus, warnt ttcut.
+- **Gewinner:** `ball.py` verfolgt den Ball. Wer ihn zuletzt auf der eigenen Tischhälfte hatte, hat den Ballwechsel verloren. Den Tisch findet ttcut selbst an seinen Linien und am Netz und prüft ihn mit dem Ball, der abwechselnd auf beiden Hälften aufspringen muss. Das geht mit einer Kamera schräg hinter einer Tischecke, links oder rechts, und mit etwa 60 Bildern pro Sekunde. Findet ttcut den Tisch nicht, bleibt nur die Haltung der Spieler nach dem Ballwechsel, und die sagt kaum mehr als Raten.
+- **Satzergebnisse:** ohne sie ist auch geraten, wer die Sätze gewonnen hat. Deshalb den Spielbericht laden oder `--expect` angeben. Dann richtet sich die Zahl der Punkte vor allem danach; sieht es im Video deutlich anders aus, warnt ttcut.
+
+Den Ball zu verfolgen dauert je nach Rechner und Video einige Minuten, mit `--hwaccel cuda` liest die Grafikkarte das Video. In „Schnitt prüfen…“ läuft es im Hintergrund: Man kann sofort anfangen, die Seite zeigt Prozent und Restzeit, und was man selbst einträgt, bleibt. Nach „Abbrechen“ zählt, was schon verfolgt ist, der Rest bleibt aus der Haltung der Spieler geschätzt, auch beim Schneiden; beim nächsten Öffnen von „Schnitt prüfen…“ geht es weiter. Das Ergebnis liegt in `<video>.ttcut.ball.json`, beim nächsten Mal werden nur neue oder verschobene Ballwechsel nachgeholt. Abschalten mit dem Haken in der GUI oder `--no-ball`. Zur Kontrolle zeichnet `python ball.py VIDEO` den gefundenen Tisch und die Aufsprünge in ein Bild neben dem Video.
 
 Zum Einbrennen `--guess-points` bei `cut` / `run`, in der GUI „Ohne Anzeigetafel: Punkte … schätzen“. Punktfolge und gelesene Anzeigetafel haben Vorrang. In „Schnitt prüfen…“ steht dann über jedem Ballwechsel der Stand und der Gewinner, `?` ist unsicher; `G` gibt den Punkt dem anderen, danach wird neu gerechnet (`<video>.ttcut.winners.json`).
 
-Gemessen an 15 Sätzen aus vier Spielen (drei Einzel, ein Doppel), die Modelle jeweils ohne das gemessene Spiel gelernt. Die Rechnung selbst wurde an denselben Spielen entwickelt. Der einzige Test an einem ganz neuen Spiel (mit dem Stand davor) ergab automatisch 1 von 3 Sätzen, mit geprüften Ballwechseln 3 von 3:
+Gemessen an 23 Sätzen aus sechs Spielen (fünf Einzel, ein Doppel), die Modelle jeweils ohne das gemessene Spiel gelernt. Die Rechnung selbst wurde an denselben Spielen entwickelt. Der einzige Test an einem bis dahin ganz neuen Spiel (mit einem früheren Stand) ergab automatisch 1 von 3 Sätzen, mit geprüften Ballwechseln 3 von 3:
 
 | Ballwechsel | Satzergebnisse | Zahl der Punkte richtig |
 |---|---|---|
-| in „Schnitt prüfen…“ geprüft | ohne | 15 von 15 Sätzen |
-| automatisch | ohne | 11 von 15, sonst 1 bis 2 Punkte daneben. Diese 4 hatten eine Warnung, 7 der richtigen aber auch |
-| automatisch | mit | 12 von 12 (richtet sich nach dem Ergebnis; für das Doppel gibt es keines) |
+| in „Schnitt prüfen…“ geprüft | ohne | 23 von 23 Sätzen |
+| automatisch | ohne | 19 von 23, sonst 1 Punkt daneben. Diese 4 hatten eine Warnung, 13 der richtigen aber auch |
+| automatisch | mit | 20 von 20 (richtet sich nach dem Ergebnis; für ein Doppel gibt es keines) |
 
-- Ein falsch eingetragenes Satzergebnis fiel in 22 von 23 Versuchen auf, wenn es 2 oder 4 Punkte daneben lag, bei nur einem Punkt in 5 von 16.
+- Gewinner der Ballwechsel (vier Einzel, 269 Punkte, automatisch erkannt, mit Satzergebnis): 222 richtig, ohne den Ball 182.
+- Ein Spiel, dessen Gewinner nie zum Lernen benutzt wurden (Doppel, abgelesen von der Klapptafel im Bild, 41 Punkte in zwei Sätzen, automatisch erkannt, ohne Satzergebnis): 36 richtig, ohne den Ball 18.
+- Ein falsch eingetragenes Satzergebnis fiel in 40 von 43 Versuchen auf, wenn es 2 bis 4 Punkte daneben lag, bei nur einem Punkt in 11 von 27.
 - Mit je einem absichtlich gelöschten, geteilten oder verschmolzenen Ballwechsel (144 Versuche, ohne Satzergebnisse) kam in 117 die richtige Zahl heraus, in 22 eine falsche mit Warnung, in 5 eine falsche ohne Warnung.
-- Gewinner der Ballwechsel (zwei Einzel, 138 Punkte, automatisch erkannt, mit Satzergebnis): 92 richtig. Raten mit bekanntem Satzergebnis käme auf gut die Hälfte. Der angezeigte Stand lag je Satz im Mittel 0,5 bis 1,3 Punkte daneben. Wer es genau haben will, korrigiert mit `G`.
+- Etwa jeder fünfte Gewinner ist also noch falsch. Wer es genau haben will, korrigiert mit `G`.
 
 Doppel und andere Kamerapositionen sind weniger sicher: das Aufschlagmodell kennt nur ein Doppel (andere Kameraposition) und drei Einzel von der Seite.
 

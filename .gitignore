@@ -14,6 +14,8 @@ ttcut-*/
 *.ttcut.board.json
 *.ttcut.looks.json
 *.ttcut.winners.json
+*.ttcut.ball.json
+*.ttcut.ball.png
 *.ttcut.proxy*.mp4*
 training/
 detector.*-2*.json

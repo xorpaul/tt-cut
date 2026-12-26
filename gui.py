@@ -74,6 +74,7 @@ DEFAULTS = {
     "points": "",
     "find_board": True,
     "guess_points": False,
+    "follow_ball": True,
     "scoreboard_pos": "tl",
     "youtube_client": "",
     "logo": False,
@@ -437,7 +438,7 @@ def build_command(cfg: dict, match_file: Path | None, dry_run: bool = False) -> 
             if boost_percent(cfg, key):
                 args += [f"--{key}", str(boost_percent(cfg, key))]
         if cfg.get("guess_points"):
-            args.append("--guess-points")
+            args += ["--guess-points", *([] if cfg.get("follow_ball") else ["--no-ball"])]
     if cfg["logo"] and not dry_run:
         args += ["--logo", cfg["logo_file"], "--logo-height", cfg["logo_height"], "--logo-pos", cfg["logo_pos"]]
     if (cfg["scoreboard"] and match_file) or (cfg["logo"] and not dry_run):
@@ -494,7 +495,7 @@ def review_commands(cfg: dict) -> list[list[str]]:
     if cfg.get("find_board"):
         cmd.append("--find-board")
     if cfg.get("guess_points") and not points_lines(cfg["points"]):
-        cmd += ["--guess-points", "--best-of", str(cfg["best_of"])]
+        cmd += ["--guess-points", "--best-of", str(cfg["best_of"]), *([] if cfg.get("follow_ball") else ["--no-ball"])]
         if cfg.get("first_server") in ("top", "bottom"):
             cmd += ["--first-server", cfg["first_server"]]
         if cfg.get("auto_colors"):
@@ -572,14 +573,17 @@ class ProgressModel:
         self.step_text = ""
         self.metrics = ""
         self.live = ""
+        self.ball = False            # is it followed in this run?
         self.title = ""              # percent, remaining time and step for the window title
         self.sets: dict[int, dict] = {}
 
     def bounds(self, phase: str) -> tuple[float, float]:
         a = 0.0 if not self.analysis else (1.0 if self.dry_run else 0.6 if self.scoreboard else 0.9)
         rest = 1.0 - a
-        c, j = (a + 0.2 * rest, a + 0.35 * rest) if self.scoreboard else (a + 0.5 * rest, 1.0)
-        return {"analyze": (0.0, a), "cut": (a, c), "join": (c, j), "encode": (j, 1.0)}[phase]
+        b = a + 0.25 * rest if self.ball else a
+        rest = 1.0 - b
+        c, j = (b + 0.2 * rest, b + 0.35 * rest) if self.scoreboard else (b + 0.5 * rest, 1.0)
+        return {"analyze": (0.0, a), "ball": (a, b), "cut": (b, c), "join": (c, j), "encode": (j, 1.0)}[phase]
 
     def handle(self, ev: dict) -> None:
         kind = ev.get("event")
@@ -587,6 +591,7 @@ class ProgressModel:
             self.analysis = bool(ev.get("to_analyze"))
         elif kind == "progress":
             ph = ev["phase"]
+            self.ball = self.ball or ph == "ball"
             lo, hi = self.bounds(ph)
             if ph == "analyze":
                 frac = ev["frame"] / max(1, ev["frames"])
@@ -610,6 +615,10 @@ class ProgressModel:
                     for k in range(n - len(ev.get("sets_in_video", [1])) + 1, n):
                         if k in self.sets:
                             self.sets[k]["status"] = "erkannt"
+            elif ph == "ball":
+                frac = total = ev["share"]
+                self.step_text = "Ball verfolgen: wer hat welchen Ballwechsel gewonnen?"
+                self.metrics = f"{100 * frac:.0f} %   Restzeit für diesen Schritt {fmt_eta(ev.get('eta_s'))}"
             elif ph in ("cut", "join"):
                 frac = ev["bytes"] / ev["expected"]
                 total = frac
@@ -626,7 +635,7 @@ class ProgressModel:
                 if ev.get("finishing"):
                     self.step_text, self.metrics = "Datei wird abgeschlossen …", ""
             self.step = min(1.0, frac)
-            what = {"analyze": "Analyse", "cut": "Schneiden", "join": "Zusammenfügen", "encode": "Einbrennen"}[ph]
+            what = {"analyze": "Analyse", "ball": "Ball verfolgen", "cut": "Schneiden", "join": "Zusammenfügen", "encode": "Einbrennen"}[ph]
             # the remaining time of the analysis is for all files, so its percent too
             self.title = "Datei wird abgeschlossen" if ev.get("finishing") else \
                 title_text(total if ph == "analyze" else frac, ev.get("eta_s"), what)
@@ -1052,6 +1061,8 @@ def main() -> None:
         row=1, column=0, columnspan=7, sticky="w", pady=(4, 0))
     ttk.Checkbutton(fs, text="Ohne Anzeigetafel: Punkte aus Aufschlag und Seitenwechsel schätzen (Gewinner in „Schnitt prüfen…“ mit G ändern)",
                     variable=v["guess_points"]).grid(row=6, column=0, columnspan=7, sticky="w", pady=(4, 0))
+    ttk.Checkbutton(fs, text="… und dafür den Ball verfolgen: dauert einige Minuten, dafür stimmen die Gewinner viel öfter",
+                    variable=v["follow_ball"]).grid(row=7, column=0, columnspan=7, sticky="w", padx=(20, 0))
     ttk.Label(fs, text="Punktfolge: leer lassen, wenn die Anzeigetafel der Halle im Bild ist oder die Punkte geschätzt werden.\n"
                        "Sonst eine Zeile pro Satz: T = oben gewinnt den Ballwechsel, B = unten").grid(
         row=2, column=0, columnspan=7, sticky="w", pady=(6, 0))

@@ -67,6 +67,7 @@ All notable changes to this project are documented in this file. The format is b
 - Review: the score at the current moment in large figures below the video. It can be corrected there with + and -, points are given with the keys `1` and `2`; what was seen before stays as it is. Rallies have the jersey colour of the player who got the point.
 - Review: button "Keine Tafel im Bild: Suche abbrechen" ends the search for a scoreboard at once, in all videos of the match.
 - "Schnitt prüfen…": set where a set begins, or that none begins there (`W` or the button below the video), when pauses and changes of ends did not tell. It counts for the score, the scoreboard and the cut, and the timeline marks the starts of the sets.
+- `ball.py`: follows the ball to see who won a rally, when the score is guessed: the player on whose half of the table it bounced last loses the rally. The table is found by its lines and the net, for a camera behind one of the corners of the table, and checked with the ball (it has to bounce on one half after the other). It runs in the background of "Schnitt prüfen…" and before cutting, with percent and remaining time, can be cancelled (what is done counts), and its result is kept in `<video>.ttcut.ball.json`; only rallies that were added or moved are looked at again. Decoded on the graphics card with `--hwaccel cuda`; what the card cannot read is read by the processor, and what cannot be read at all is tried again next time. Needs a video with about 60 frames per second, otherwise the winners are guessed from the poses as before. `--no-ball` or the checkbox in the GUI turns it off; `python ball.py VIDEO` draws the table and the bounces it found.
 
 ### Changed
 
@@ -81,6 +82,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Review: a score typed in or confirmed for a rally that was deleted later was given to the rally before it and shifted the points of the set. Now it counts as the score before the next rally.
 - `segments --expect` crashed.
 - `from-edit` could not read the burnt-in scoreboard of 1080p videos (odd crop size).
 - An analysis without decoded frames stops with a message instead of a traceback.

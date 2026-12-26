@@ -414,6 +414,54 @@ class Guesser:
                     self.state = new
 
 
+class Follower:
+    """Follows the ball (ball.py) in the background when the score is guessed,
+    at the start and in rallies that were added or moved. `follow` gets the
+    rallies of the videos and returns how many videos it did something for."""
+
+    def __init__(self, items: list[dict], follow, again):
+        self.items, self.follow, self.again = items, follow, again
+        self.state: dict = {}                    # while it runs: share done, seconds left
+        self.halt, self.wake = threading.Event(), threading.Event()
+        self.thread = threading.Thread(target=self.work, daemon=True)
+        if follow:
+            self.wake.set()
+            self.thread.start()
+
+    def look(self) -> None:
+        self.wake.set()
+
+    def videos(self) -> dict:
+        """Their rallies; where the scoreboard was read nothing is guessed"""
+        return {it["path"]: list(it["rallies"]) for it in self.items if not (it["board"] and "points" in it["board"])}
+
+    def stop(self, leave: bool) -> None:
+        """leave: what is done counts, and cutting does not go on with the rest"""
+        self.halt.set()
+        self.wake.set()
+        if self.follow and self.thread.is_alive():
+            self.thread.join(10)
+        if self.follow and leave:
+            self.follow(self.videos(), leave=True)
+            self.again()
+
+    def report(self, share: float, left: float | None) -> None:
+        self.state = {"share": round(share, 3), "left": None if left is None else round(left)}
+
+    def work(self) -> None:
+        while not self.halt.is_set():
+            self.wake.wait()
+            self.wake.clear()
+            if self.halt.is_set():
+                break
+            try:
+                if self.follow(self.videos(), report=self.report, stop=self.halt, ready=lambda v: self.again()):
+                    self.wake.set()              # corrected in the meantime?
+            except Exception as e:  # noqa: BLE001 - the winners are guessed from the poses then
+                print(f"Ball nicht verfolgt: {e}", file=sys.stderr)
+            self.state = {}
+
+
 def clean_quad(raw) -> list[list[float]]:
     q = [[float(x), float(y)] for x, y in raw]
     if len(q) != 4 or not all(0 <= c <= 1 for p in q for c in p):
@@ -439,13 +487,14 @@ def clean_rallies(raw, duration: float) -> list[tuple[float, float, bool]]:
 
 
 def serve(items: list[dict], save, hwaccel: list[str], open_browser: bool = True, port: int = 0,
-          find_board: bool = False, solve=None, encoder: str = "libx264") -> str:
+          find_board: bool = False, solve=None, encoder: str = "libx264", follow=None) -> str:
     """Run the page until the user is finished; returns 'cut' or 'close'.
     save(index, rallies, done) stores the corrections of one video."""
     token = secrets.token_urlsafe(16)
     proxies = Proxies(items, hwaccel, encoder)
     boards = Boards(items, proxies, find_board)
     guesser = Guesser(items, solve)
+    follower = Follower(items, follow, guesser.again)
     result = {"action": "close"}
     lock = threading.Lock()
 
@@ -488,7 +537,7 @@ def serve(items: list[dict], save, hwaccel: list[str], open_browser: bool = True
                 if want.isdigit() and int(want) < len(items):
                     proxies.wanted = int(want)
                 self.json({"progress": proxies.progress, "speed": proxies.speed, "copy": [proxies.needed(k) for k in range(len(items))], "errors": proxies.errors,
-                           "boards": [it["board"] for it in items], "guess": guesser.state})
+                           "boards": [it["board"] for it in items], "guess": guesser.state, "ball": follower.state})
             elif m := re.fullmatch(r"/video/(\d+)", url.path):
                 i = int(m.group(1))
                 path = items[i]["path"] if i < len(items) else None
@@ -550,6 +599,7 @@ def serve(items: list[dict], save, hwaccel: list[str], open_browser: bool = True
                         items[i].update(rallies=rallies, done=bool(data["done"]))
                     if moved:
                         guesser.again()
+                        follower.look()
                     self.json({"ok": True})
                 elif url.path == "/copy":
                     i = int(data["video"])
@@ -585,6 +635,9 @@ def serve(items: list[dict], save, hwaccel: list[str], open_browser: bool = True
                         raise ValueError("no such video")
                     guesser.divide(i, float(data["t"]), bool(data["on"]))
                     self.json({"ok": True})
+                elif url.path == "/ball":
+                    follower.stop(True)
+                    self.json({"ok": True})
                 elif url.path == "/finish":
                     result["action"] = "cut" if data.get("cut") else "close"
                     self.json({"ok": True})
@@ -610,6 +663,7 @@ def serve(items: list[dict], save, hwaccel: list[str], open_browser: bool = True
     try:
         server.serve_forever(poll_interval=0.2)
     finally:
+        follower.stop(result["action"] == "cut")
         proxies.stop()
         server.server_close()
     return result["action"]
@@ -651,7 +705,7 @@ canvas{display:block;width:100%;background:var(--panel);border-radius:4px;touch-
 <header><div id="tabs"></div>
 <button id="close">Schließen ohne Schneiden</button><button id="cut" class="main">Fertig, Video schneiden</button></header>
 <main><div id="stage"><video id="v" preload="auto"></video><canvas id="mark"></canvas><div id="wait"></div></div>
-<aside><h2>Tasten</h2><div class="keys">
+<aside><div id="ball" style="display:none"><h2>Ball</h2><span></span> <button title="Was schon verfolgt ist, zählt. Der Rest bleibt aus der Haltung der Spieler geschätzt, auch beim Schneiden">Abbrechen</button></div><h2>Tasten</h2><div class="keys">
 <div><span>Abspielen / Pause</span><span><kbd>Leer</kbd></span></div>
 <div><span>1 s zurück / vor</span><span><kbd>←</kbd><kbd>→</kbd></span></div>
 <div><span>Fein (0,1 s)</span><span><kbd>Umschalt</kbd>+<kbd>←</kbd><kbd>→</kbd></span></div>
@@ -743,6 +797,12 @@ function spots(){const al=align(),b=W().board,off=al?al.extra.length+al.missing.
 function dots(){const e=$("dots");if(e)e.textContent=".".repeat(1+Math.floor(Date.now()/500)%3)}
 setInterval(dots,100);
 // Score worked out from serves and changes of ends; a scoreboard that was read counts more
+let following=false;
+function showBall(b){following=b.share!==undefined;$("ball").style.display=following?"":"none";if(!following)return;
+  $("ball").querySelector("span").textContent="Wird verfolgt, danach stimmen die Gewinner der Ballwechsel öfter: "+Math.floor(b.share*100)+" %"+(b.left==null?"":" · noch etwa "+about(b.left))}
+async function stopBall(){try{await fetch(api("/ball"),{method:"POST",body:"{}"})}catch(x){}await progress()}
+$("ball").lastChild.onclick=e=>{e.currentTarget.blur();stopBall()};
+const about=q=>q<60?Math.max(1,q)+" s":Math.floor(q/60)+":"+String(q%60).padStart(2,"0")+" min";
 let G={};const guessing=()=>G.sets&&!(W().board&&W().board.points);
 const pointAt=r=>guessing()?G.sets.filter(s=>s.video===n).flatMap(s=>s.points).find(p=>p.start!=null&&p.start<(r[0]+r[1])/2&&(r[0]+r[1])/2<p.end):null;
 const winner=p=>p.won?W().names[p.won==="T"?0:1]:p.side==="near"?"vorne":"hinten";
@@ -853,7 +913,7 @@ function open_(i){if(mk)markStop();commit();n=i;sel=-1;v.pause();v.removeAttribu
   info();showGuess();progress()}
 let asked=0;
 function copying(s){   // the small copy: how far, how fast, how long it still takes
-  const about=q=>q<60?Math.max(1,q)+" s":Math.floor(q/60)+":"+String(q%60).padStart(2,"0")+" min",pct=i=>Math.floor(ready[i]*100)+" %";
+  const pct=i=>Math.floor(ready[i]*100)+" %";
   const known=s&&s.video!==undefined&&making[s.video],rate=known?" · "+s.fps+" Bilder/s ("+String(s.x).replace(".",",")+"× Echtzeit)":"";
   const all=known&&s.all>s.left?" · alle Videos noch etwa "+about(s.all):"";
   if(!known&&!making[n])return"";
@@ -884,9 +944,9 @@ async function progress(){if(closed)return;const mine=++asked;try{const a=await(
   if(v.dataset.i!==String(n)&&(ready[n]>=1||!unplayable[n]))source(ready[n]>=1?"copy":"original");
   w.style.display=v.dataset.i===String(n)?"none":"flex";
   w.textContent="Der Browser kann dieses Video nicht direkt abspielen. "+(a.errors[n]?"Kleine Kopie fehlgeschlagen: "+a.errors[n]:copying(a.speed));
-  showSource(a);
+  showSource(a);showBall(a.ball||{});
   }catch(e){say("Keine Verbindung zu ttcut. Läuft das Programm noch?",true)}}
-setInterval(()=>{if(n>=0&&(v.dataset.i!==String(n)||making.some(x=>x)||vids.some(busy)||(G.status&&!G.status.startsWith("nicht"))))progress()},1000);
+setInterval(()=>{if(n>=0&&(v.dataset.i!==String(n)||making.some(x=>x)||following||vids.some(busy)||(G.status&&!G.status.startsWith("nicht"))))progress()},1000);
 function seek(t){v.currentTime=clamp(t,0,W().duration-0.05)}
 function toggle(){v.paused?v.play().catch(()=>{}):v.pause()}
 function jump(dir){const e=R().flatMap(r=>[r[0],r[1]]),t=v.currentTime+1.5;
@@ -926,6 +986,10 @@ async function finish(cut){if(cut){const open=vids.filter(w=>!w.done).length;
     const need=w=>w.need_board&&busy(w);
     if(vids.some(need)){$("cut").disabled=true;while(vids.some(need)){say("Die Tafel wird noch gelesen ("+vids.filter(need).length+" Video(s)), danach geht es weiter …");await new Promise(r=>setTimeout(r,500))}$("cut").disabled=false}}
   await commit();if(!await flush())return;
+  if(cut){await new Promise(r=>setTimeout(r,300));await progress();             // a rally just moved is looked at, too
+    if(following){if(!confirm("Der Ball wird noch verfolgt. Jetzt abbrechen? Was schon verfolgt ist, zählt, der Stand kann sich dadurch noch ändern. Danach noch einmal auf „Fertig“ klicken."))return;
+      $("cut").disabled=true;await stopBall();for(let i=0;i<100&&(following||G.status&&!G.status.startsWith("nicht"));i++){await new Promise(r=>setTimeout(r,200));await progress()}
+      $("cut").disabled=false;say("Der Stand ist jetzt endgültig. Bitte kurz ansehen und noch einmal auf „Fertig, Video schneiden“ klicken.");return}}
   try{await fetch(api("/finish"),{method:"POST",body:JSON.stringify({cut})})}catch(e){}
   closed=true;v.pause();const p=document.createElement("p");p.style.margin="40px";
   p.textContent=cut?"Gespeichert. ttcut schneidet jetzt das Video, dieses Fenster kann zu.":"Gespeichert. Dieses Fenster kann zu.";
