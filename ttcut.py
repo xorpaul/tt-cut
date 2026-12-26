@@ -820,11 +820,24 @@ def build_segments(rows: list[dict], keyframes: list[float], duration: float, p:
     return [(s, e) for s, e in out]
 
 
-def split_sets(segs: list[tuple[float, float]], set_gap: float) -> list[list[tuple[float, float]]]:
-    """Group segments into sets: a pause longer than set_gap starts a new one."""
+def starts_by_hand(rallies: list[tuple[float, float]], breaks: dict[float, bool], late: float = 0.0) -> dict[int, bool]:
+    """{number of a rally: a set begins with it, or certainly not}. A time set
+    by hand means the rally there; if that is gone, the next one."""
+    out = {}
+    for t, on in sorted(breaks.items()):
+        i = next((i for i, r in enumerate(rallies) if r[1] + late > t), None)
+        if i is not None:
+            out[i] = on
+    return out
+
+
+def split_sets(segs: list[tuple[float, float]], set_gap: float, breaks: dict[float, bool] | None = None) -> list[list[tuple[float, float]]]:
+    """Group segments into sets: a pause longer than set_gap starts a new one,
+    unless breaks (set by hand, see starts_by_hand) say otherwise."""
     sets: list[list[tuple[float, float]]] = []
-    for seg in segs:
-        if not sets or seg[0] - sets[-1][-1][1] > set_gap:
+    said = starts_by_hand(segs, breaks or {})
+    for i, seg in enumerate(segs):
+        if not sets or said.get(i, seg[0] - sets[-1][-1][1] > set_gap):
             sets.append([])
         sets[-1].append(seg)
     return sets
@@ -954,7 +967,7 @@ def plan_video(video: Path, csv_path: Path, p: Params, single_set: bool = False,
                reviewed: list[tuple[float, float]] | None = None) -> list[SetPlan]:
     """The sets of one video. single_set: the whole video is one set (long
     pauses inside, e.g. the change of ends at 5 points in the deciding set,
-    do not split it). reviewed: rallies corrected by hand, cut as they are
+    do not split it). Starts of sets set by hand count in any case. reviewed: rallies corrected by hand, cut as they are
     (only snapped outwards to keyframes)."""
     _, _, dur = probe_video(video)
     if reviewed is not None:
@@ -962,11 +975,23 @@ def plan_video(video: Path, csv_path: Path, p: Params, single_set: bool = False,
     else:
         rows = read_csv(csv_path, load_detector(p.detector))
         rallies = rally_phases(rows, p)
-    segs = build_segments(rows, keyframe_times(video), dur, p, rallies)
-    plans = []
-    for st in ([segs] if single_set and segs else split_sets(segs, p.set_gap)):
-        inside = [r for r in rallies if st[0][0] <= r[0] < st[-1][1]]
-        plans.append(SetPlan(video, st, inside))
+    from points import read_breaks
+    said = starts_by_hand(rallies, read_breaks(video), p.post)
+    keyframes, gap = keyframe_times(video), float("inf") if single_set else p.set_gap
+    plans, cuts = [], [0, *(i for i, on in said.items() if on and i), len(rallies)]
+    for a, b in zip(cuts, cuts[1:]):             # what lies between starts set by hand never shares a segment
+        segs = build_segments(rows, keyframes, dur, p, rallies[a:b])
+        if plans and segs:
+            end = plans[-1].segments[-1][1]
+            segs = [(max(s, end), e) for s, e in segs if e > end]
+            if not segs:                         # all within one keyframe step of the set before
+                plans[-1].rallies.extend(rallies[a:b])
+                continue
+        joined = {(s + e) / 2: False for s, e in segs if any(not on and s <= rallies[i][0] < e for i, on in said.items())}
+        sets = split_sets(segs, gap, joined)
+        for k, st in enumerate(sets):
+            inside = [r for r in rallies[a:b] if (k == 0 or st[0][0] <= r[0]) and (st is sets[-1] or r[0] < st[-1][1])]
+            plans.append(SetPlan(video, st, inside))
     return plans
 
 
@@ -1132,7 +1157,7 @@ def review(videos: list[Path], p: Params, zones: dict, training: Path, expected:
                 import points
                 played = [[(r[0], r[1]) for r in rs if not (len(r) > 2 and r[2])] for rs in state]    # without lets
                 parts = [points.Part(v, st, True) for v, rs in zip(videos, played)
-                         for st in ([rs] if len(expected) == len(videos) else split_sets(rs, p.set_gap)) if st]
+                         for st in split_sets(rs, float("inf") if len(expected) == len(videos) else p.set_gap, points.read_breaks(v)) if st]
                 g = points.guess(parts, p, zones, guess["best_of"], expected, guess["first_server"],
                                  one_set_per_video=len(expected) == len(videos), names=names, log=lambda t: None,
                                  **points.by_hand(videos))

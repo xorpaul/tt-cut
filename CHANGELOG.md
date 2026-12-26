@@ -66,9 +66,13 @@ All notable changes to this project are documented in this file. The format is b
 - GUI: percent and remaining time of analysis, cutting, burning in and the YouTube upload in the window title, so they can be seen in the taskbar.
 - Review: the score at the current moment in large figures below the video. It can be corrected there with + and -, points are given with the keys `1` and `2`; what was seen before stays as it is. Rallies have the jersey colour of the player who got the point.
 - Review: button "Keine Tafel im Bild: Suche abbrechen" ends the search for a scoreboard at once, in all videos of the match.
+- "Schnitt prüfen…": set where a set begins, or that none begins there (`W` or the button below the video), when pauses and changes of ends did not tell. It counts for the score, the scoreboard and the cut, and the timeline marks the starts of the sets.
 
 ### Changed
 
+- Score without a scoreboard: the sets are divided by the changes of ends also when the last sets are in another video, and the camera may stand at the other end of the table there. Before, the names were swapped in such a video.
+- Review: the browser plays the original video at once. A small copy is made only with the button "Kleine Kopie erstellen", for videos the browser cannot play, and in the background to read a scoreboard.
+- Review: while the copy for the browser is made, the page shows frames per second, speed and remaining time, also for all videos together.
 - Review: the copy for the browser is made on the NVIDIA card when `cuda` or an NVENC encoder is chosen (decoding, scaling and encoding), before only the decoding was. Without a card it takes about half the time for 1080p and two thirds for 4K, with 30 instead of 60 frames per second.
 - When there are as many set scores as videos, every video is one set (the long pause at the change of ends in the deciding set no longer splits it).
 - `run` analyses videos again whose analysis has no pose file yet.
