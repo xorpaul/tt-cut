@@ -53,27 +53,50 @@ def crop(frame, zoom: float = 1.0, cx: float = 0.5, cy: float = 0.5):
     return frame.convert("RGB").resize(SIZE, Image.LANCZOS, box=crop_box(*frame.size, zoom, cx, cy))
 
 
-def draw_text(picture, top: str = "", middle: str = "", bottom: str = ""):
-    """The lines in white capitals with a black edge and a soft shadow on a picture of SIZE."""
+def blur_areas(frame, areas: list[tuple[float, float, float, float]]):
+    """The frame with these parts (x0, y0, x1, y1, each 0 to 1) made unreadable, e.g. a burnt-in scoreboard."""
     from PIL import Image, ImageDraw, ImageFilter
-    todo = []
+    out = frame.convert("RGB")                   # a copy when it is RGB already
+    if out is frame:
+        out = frame.copy()
+    for x0, y0, x1, y1 in areas:
+        x0, x1 = sorted(round(min(1.0, max(0.0, x)) * out.width) for x in (x0, x1))
+        y0, y1 = sorted(round(min(1.0, max(0.0, y)) * out.height) for y in (y0, y1))
+        w, h = x1 - x0, y1 - y0
+        if w < 2 or h < 2:
+            continue
+        soft = max(1, min(w, h) // 12)           # the edge fades outside of the area: all of it is unreadable
+        box = (max(0, x0 - 3 * soft), max(0, y0 - 3 * soft), min(out.width, x1 + 3 * soft), min(out.height, y1 + 3 * soft))
+        part = out.crop(box)
+        mask = Image.new("L", part.size)
+        ImageDraw.Draw(mask).rectangle((x0 - box[0] - 2 * soft, y0 - box[1] - 2 * soft,
+                                        x1 - box[0] + 2 * soft, y1 - box[1] + 2 * soft), fill=255)
+        out.paste(part.filter(ImageFilter.GaussianBlur(max(6, min(w, h) / 3))), box[:2],
+                  mask.filter(ImageFilter.GaussianBlur(soft / 2)))
+    return out
+
+
+@functools.lru_cache(maxsize=4)
+def _text_masks(top: str, middle: str, bottom: str) -> tuple:
+    """Shadow, black edge and white letters; kept, because drawing them takes longer than all the rest."""
+    from PIL import Image, ImageDraw, ImageFilter
+    shadow, edge, letters = (Image.new("L", SIZE) for _ in range(3))
     for key, text in (("top", top), ("middle", middle), ("bottom", bottom)):
         text = " ".join(text.split()).upper()
         if text:
             centre, cap = LINES[key]
             font, height = fit_font(text, cap)
-            todo.append(((SIZE[0] / 2, centre + height / 2), text, font))
-    shadow = Image.new("L", SIZE)
-    d = ImageDraw.Draw(shadow)
-    for at, text, font in todo:
-        d.text(at, text, font=font, fill=255, anchor="ms", stroke_width=STROKE + 2, stroke_fill=255)
+            at = (SIZE[0] / 2, centre + height / 2)
+            for mask, stroke in ((shadow, STROKE + 2), (edge, STROKE), (letters, 0)):
+                ImageDraw.Draw(mask).text(at, text, font=font, fill=255, anchor="ms", stroke_width=stroke)
+    return shadow.filter(ImageFilter.GaussianBlur(4)), edge, letters
+
+
+def draw_text(picture, top: str = "", middle: str = "", bottom: str = ""):
+    """The lines in white capitals with a black edge and a soft shadow on a picture of SIZE."""
     out = picture.copy()
-    out.paste((0, 0, 0), (0, 0), shadow.filter(ImageFilter.GaussianBlur(4)))
-    d = ImageDraw.Draw(out)
-    for at, text, font in todo:                  # all edges first: they must not cover a neighbour line
-        d.text(at, text, font=font, fill="black", anchor="ms", stroke_width=STROKE, stroke_fill="black")
-    for at, text, font in todo:
-        d.text(at, text, font=font, fill="white", anchor="ms")
+    for mask, colour in zip(_text_masks(top, middle, bottom), ((0, 0, 0), (0, 0, 0), (255, 255, 255))):
+        out.paste(colour, (0, 0), mask)
     return out
 
 

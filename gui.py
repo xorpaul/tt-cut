@@ -2100,7 +2100,7 @@ def main() -> None:
         """lines: variables of the three lines; upload: the video to upload; picture: gets the path of the
         saved file; None: ask where to save it. Returns the window, None when there is no video."""
         try:
-            from PIL import Image
+            from PIL import Image, ImageDraw
         except ImportError:
             messagebox.showerror("Vorschaubild", "Das Python-Paket pillow fehlt.", parent=parent)
             return
@@ -2117,10 +2117,10 @@ def main() -> None:
         win = tk.Toplevel(parent)
         win.title("Vorschaubild für YouTube")
         win.configure(bg=colors()["bg"])
-        width = max(480, min(960, root.winfo_screenwidth() - 60, (root.winfo_screenheight() - 480) * 16 // 9))
+        width = max(480, min(960, root.winfo_screenwidth() - 60, (root.winfo_screenheight() - 505) * 16 // 9))
         cell = width // th.STRIP_COLUMNS // 2 * 2
         st = {"places": [], "i": 0, "sec": 0.0, "frame": None, "cx": 0.5, "cy": 0.5, "gen": 0, "strip_gen": 0,
-              "load": None, "draw": None, "photo": None, "strip": None, "first": 0.0}
+              "load": None, "draw": None, "photo": None, "strip": None, "first": 0.0, "areas": [], "drag": None, "new": None, "clean": None}
         form = ttk.Frame(win, padding=(8, 8, 8, 4))
         form.pack(fill="x")
         form.columnconfigure(1, weight=1)
@@ -2139,12 +2139,18 @@ def main() -> None:
         ttk.Label(form, text="Ausschnitt:").grid(row=4, column=0, sticky="w")
         zoom = ttk.Scale(form, from_=1.0, to=3.0, value=1.0, command=lambda _x: redraw())
         zoom.grid(row=4, column=1, sticky="ew", padx=4)
-        ttk.Label(form, text="Ins Bild klicken: diese Stelle in die Mitte (bei vergrößertem Ausschnitt)",
-                  style="Muted.TLabel").grid(row=4, column=2, columnspan=2, sticky="w")
+        ttk.Label(form, text="Mit der Maus im Bild:").grid(row=5, column=0, sticky="w")
+        mouse = ttk.Frame(form)
+        mouse.grid(row=5, column=1, columnspan=3, sticky="w", padx=4)
+        mode = tk.StringVar(value="move")
+        ttk.Radiobutton(mouse, text="Ausschnitt verschieben (wenn vergrößert)", value="move", variable=mode).pack(side="left")
+        ttk.Radiobutton(mouse, text="Bereich unkenntlich machen, z. B. Scoreboard", value="blur", variable=mode).pack(
+            side="left", padx=8)
+        ttk.Button(mouse, text="Letzten Bereich entfernen", command=lambda: undo_area()).pack(side="left")
         info = ttk.Label(form, text="lade …")
-        info.grid(row=5, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        info.grid(row=6, column=0, columnspan=3, sticky="w", pady=(4, 0))
         save_btn = ttk.Button(form, text="Speichern und verwenden" if picture else "Speichern unter…", command=lambda: save(), state="disabled")
-        save_btn.grid(row=5, column=3, sticky="e", pady=(4, 0))
+        save_btn.grid(row=6, column=3, sticky="e", pady=(4, 0))
         pic = tk.Label(win, borderwidth=0, highlightthickness=0, bg=colors()["bg"])
         pic.pack(padx=8)
         strip = tk.Label(win, borderwidth=0, highlightthickness=0, bg=colors()["bg"], cursor="hand2")
@@ -2159,7 +2165,10 @@ def main() -> None:
             return tk.PhotoImage(data=base64.b64encode(buf.getvalue()).decode("ascii"))
 
         def result():
-            img = th.crop(st["frame"], float(zoom.get()), st["cx"], st["cy"])
+            key = (st["frame"], list(st["areas"]))
+            if st["clean"] is None or st["clean"][0] != key:     # not again for every step of the mouse
+                st["clean"] = key, th.blur_areas(*key)
+            img = th.crop(st["clean"][1], float(zoom.get()), st["cx"], st["cy"])
             if cfg["scoreboard"] and original:           # as in the finished video
                 img = graded(img, boost_percent(cfg, "saturation"), boost_percent(cfg, "contrast"),
                              balance_percent(cfg, "warmth"), balance_percent(cfg, "tint"))
@@ -2168,7 +2177,12 @@ def main() -> None:
         def draw():
             st["draw"] = None
             if st["frame"] is not None:
-                st["photo"] = photo(result().resize((width, width * 9 // 16)))
+                img = result().resize((width, width * 9 // 16))
+                if st["new"]:                            # the area being drawn
+                    (ax, ay), (bx, by) = st["new"]
+                    ImageDraw.Draw(img).rectangle((min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)),
+                                                  outline="#ffdd00", width=2)
+                st["photo"] = photo(img)
                 pic.configure(image=st["photo"])
 
         def redraw(*_):
@@ -2250,14 +2264,47 @@ def main() -> None:
                 seek(st["first"] + (row * th.STRIP_COLUMNS + col) * th.STRIP_STEP)
         strip.bind("<Button-1>", choose)
 
-        def centre(e):
-            f = st["frame"]
-            if f is not None:
-                x0, y0, x1, y1 = th.crop_box(*f.size, float(zoom.get()), st["cx"], st["cy"])
-                st["cx"] = (x0 + (x1 - x0) * e.x / width) / f.width
-                st["cy"] = (y0 + (y1 - y0) * e.y / (width * 9 // 16)) / f.height
+        def shown():
+            return th.crop_box(*st["frame"].size, float(zoom.get()), st["cx"], st["cy"])
+
+        def press(e):
+            if st["frame"] is not None:
+                st["drag"] = (e.x, e.y, shown())
+
+        def drag(e):
+            if st["drag"] is None:
+                return
+            x, y, (x0, y0, x1, y1) = st["drag"]
+            if mode.get() == "blur":
+                st["new"] = ((x, y), (e.x, e.y))
+            else:                                        # the picture follows the mouse, up to its edges
+                f, scale = st["frame"], (x1 - x0) / width
+                w, h = x1 - x0, y1 - y0
+                left = min(max(0.0, x0 - (e.x - x) * scale), f.width - w)
+                upper = min(max(0.0, y0 - (e.y - y) * scale), f.height - h)
+                st["cx"], st["cy"] = (left + w / 2) / f.width, (upper + h / 2) / f.height
+            redraw()
+
+        def release(_e):
+            new, held = st["new"], st["drag"]
+            st["new"] = st["drag"] = None
+            if not new:
+                return
+            (ax, ay), (bx, by) = new
+            if abs(ax - bx) >= 5 and abs(ay - by) >= 5:  # kept as part of the frame: it stays there with every zoom
+                f, (x0, y0, x1, _) = st["frame"], held[2]
+                scale = (x1 - x0) / width
+                st["areas"].append(((x0 + ax * scale) / f.width, (y0 + ay * scale) / f.height,
+                                    (x0 + bx * scale) / f.width, (y0 + by * scale) / f.height))
+            redraw()
+
+        def undo_area():
+            if st["areas"]:
+                st["areas"].pop()
                 redraw()
-        pic.bind("<Button-1>", centre)
+        pic.bind("<Button-1>", press)
+        pic.bind("<B1-Motion>", drag)
+        pic.bind("<ButtonRelease-1>", release)
 
         def save():
             target = thumbnail_path(upload or vids[0])
