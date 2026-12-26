@@ -5,8 +5,8 @@
 
 Needs an OAuth client of type "Desktop app" from a Google Cloud project of
 your own with the YouTube Data API v3 switched on (see README). The first
-upload opens the browser for the login; the permission (upload only) is kept
-in ~/.ttcut_youtube.json. Only the standard library is used.
+upload opens the browser for the login; the permission (upload only, or also
+the playlists once they are used) is kept in ~/.ttcut_youtube.json. Only the standard library is used.
 """
 from __future__ import annotations
 
@@ -27,7 +27,10 @@ from pathlib import Path
 
 TOKEN_FILE = Path.home() / ".ttcut_youtube.json"
 SCOPE = "https://www.googleapis.com/auth/youtube.upload"
+SCOPE_PLAYLISTS = "https://www.googleapis.com/auth/youtube"         # there is no smaller one to add to a playlist
+API = "https://www.googleapis.com/youtube/v3/"
 UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status"
+THUMBNAIL_URL = "https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId="
 CHUNK = 32 * 1024 * 1024        # must be a multiple of 256 KiB
 CATEGORY_SPORTS = "17"
 TAGS = ["table tennis", "tischtennis"]
@@ -65,10 +68,12 @@ def _token_request(client: dict, **fields) -> dict:
 def _save(client: dict, tok: dict) -> None:
     fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)      # readable for the user only
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({"client_id": client["client_id"], "refresh_token": tok["refresh_token"]}, f)
+        json.dump({"client_id": client["client_id"], "refresh_token": tok["refresh_token"],
+                   "scope": tok.get("scope") or SCOPE}, f)
 
 
-def login(client: dict, open_browser=webbrowser.open, timeout: float = 300, cancelled=lambda: False) -> dict:
+def login(client: dict, open_browser=webbrowser.open, timeout: float = 300, cancelled=lambda: False,
+          scope: str = SCOPE) -> dict:
     """Ask for the permission in the browser; the answer comes to a port on this computer."""
     verifier, state = secrets.token_urlsafe(64), secrets.token_urlsafe(24)
     answer: dict = {}
@@ -91,7 +96,7 @@ def login(client: dict, open_browser=webbrowser.open, timeout: float = 300, canc
         redirect = f"http://127.0.0.1:{srv.server_port}"
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
         open_browser(client["auth_uri"] + "?" + urllib.parse.urlencode({
-            "client_id": client["client_id"], "redirect_uri": redirect, "response_type": "code", "scope": SCOPE,
+            "client_id": client["client_id"], "redirect_uri": redirect, "response_type": "code", "scope": scope,
             "state": state, "code_challenge": challenge, "code_challenge_method": "S256",
             "access_type": "offline", "prompt": "consent"}))
         end = time.monotonic() + timeout
@@ -107,22 +112,38 @@ def login(client: dict, open_browser=webbrowser.open, timeout: float = 300, canc
                          grant_type="authorization_code")
     if "refresh_token" not in tok:
         raise RuntimeError("Google hat keine dauerhafte Erlaubnis geschickt")
+    if scope not in (tok.get("scope") or scope).split():      # the box was not ticked
+        raise RuntimeError("Die Erlaubnis wurde bei der Anmeldung nicht erteilt")
     _save(client, tok)
     return tok
+
+
+def _saved(client: dict) -> tuple[str, list[str]]:
+    """The kept refresh token and what it allows."""
+    try:
+        saved = json.loads(TOKEN_FILE.read_text(encoding="utf-8"))
+        if saved.get("client_id") == client["client_id"]:
+            return saved["refresh_token"], saved.get("scope", SCOPE).split()
+    except (OSError, ValueError, KeyError, AttributeError):
+        pass
+    return "", []
+
+
+def playlists_allowed(client: dict) -> bool:
+    return SCOPE_PLAYLISTS in _saved(client)[1]
 
 
 class Session:
     """A valid access token, renewed in time: large uploads take hours."""
 
-    def __init__(self, client: dict, **login_args):
-        self.client, self.login_args = client, login_args
-        self.token, self.until, self.refresh = "", 0.0, ""
-        try:
-            saved = json.loads(TOKEN_FILE.read_text(encoding="utf-8"))
-            if saved.get("client_id") == client["client_id"]:
-                self.refresh = saved["refresh_token"]
-        except (OSError, ValueError, KeyError):
-            pass
+    def __init__(self, client: dict, playlists: bool = False, may_login: bool = True, **login_args):
+        self.client, self.login_args, self.may_login = client, login_args, may_login
+        self.token, self.until = "", 0.0
+        self.refresh, scopes = _saved(client)
+        if playlists or SCOPE_PLAYLISTS in scopes:       # a new login must not lose the playlists
+            login_args["scope"] = SCOPE_PLAYLISTS        # includes the upload
+            if SCOPE_PLAYLISTS not in scopes:
+                self.refresh = ""
 
     def access(self) -> str:
         if time.time() < self.until - 300:
@@ -135,6 +156,8 @@ class Session:
                 if e.code not in (400, 401):            # expired or withdrawn: log in again
                     raise
         if tok is None:
+            if not self.may_login:
+                raise RuntimeError("Anmeldung abgelaufen, bitte „Laden“ klicken")
             tok = login(self.client, **self.login_args)
             self.refresh = tok["refresh_token"]
         self.token, self.until = tok["access_token"], time.time() + tok.get("expires_in", 3600)
@@ -210,6 +233,46 @@ def upload(video: Path, title: str, description: str, client: dict, on_progress=
                     time.sleep(0.2)
 
 
+def set_thumbnail(video_id: str, picture: bytes, client: dict, cancelled=lambda: False) -> None:
+    """Set a JPEG or PNG as thumbnail of an uploaded video. YouTube allows it
+    only for channels with a confirmed phone number."""
+    try:
+        ses = Session(client, cancelled=cancelled)
+        kind = "image/png" if picture.startswith(b"\x89PNG") else "image/jpeg"
+        with urllib.request.urlopen(urllib.request.Request(
+                THUMBNAIL_URL + urllib.parse.quote(video_id), data=picture, method="POST",
+                headers={"Authorization": f"Bearer {ses.access()}", "Content-Type": kind}), timeout=120) as r:
+            r.read()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(_error_text(e)) from None
+
+
+def _api(ses: Session, path: str, body: dict | None = None) -> dict:
+    try:
+        with urllib.request.urlopen(urllib.request.Request(
+                API + path, data=json.dumps(body).encode() if body else None,
+                headers={"Authorization": f"Bearer {ses.access()}", "Content-Type": "application/json"}), timeout=60) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(_error_text(e)) from None
+
+
+def playlists(client: dict, cancelled=lambda: False, may_login: bool = True) -> list[tuple[str, str]]:
+    """(id, title) of all playlists of the channel; asks for the permission the first time."""
+    ses, out, page = Session(client, playlists=True, may_login=may_login, cancelled=cancelled), [], ""
+    while True:
+        d = _api(ses, "playlists?part=snippet&mine=true&maxResults=50" + (f"&pageToken={urllib.parse.quote(page)}" if page else ""))
+        out += [(x["id"], x["snippet"]["title"]) for x in d.get("items", [])]
+        page = d.get("nextPageToken", "")
+        if not page:
+            return out
+
+
+def add_to_playlist(video_id: str, playlist_id: str, client: dict, cancelled=lambda: False) -> None:
+    _api(Session(client, playlists=True, cancelled=cancelled), "playlistItems?part=snippet", {
+        "snippet": {"playlistId": playlist_id, "resourceId": {"kind": "youtube#video", "videoId": video_id}}})
+
+
 def studio_url(video_id: str) -> str:
     return f"https://studio.youtube.com/video/{video_id}/edit"
 
@@ -220,13 +283,21 @@ def main() -> None:
     ap.add_argument("--client", type=Path, required=True, help="client_secret.json of your Google Cloud project")
     ap.add_argument("--title", required=True)
     ap.add_argument("--description-file", type=Path)
+    ap.add_argument("--thumbnail", type=Path, help="JPEG or PNG, 1280x720")
     a = ap.parse_args()
+    if a.thumbnail and not a.thumbnail.is_file():
+        sys.exit(f"{a.thumbnail} not found")
     text = a.description_file.read_text(encoding="utf-8") if a.description_file else ""
     try:
         vid = upload(a.video, a.title, text, load_client(a.client),
                      lambda s, t: print(f"\r{s / t:6.1%} von {t / 1e9:.1f} GB", end="", file=sys.stderr))
     except RuntimeError as e:
         sys.exit(str(e))
+    if a.thumbnail:
+        try:
+            set_thumbnail(vid, a.thumbnail.read_bytes(), load_client(a.client))
+        except (RuntimeError, OSError) as e:             # the video is there all the same
+            print(f"\nVorschaubild nicht gesetzt: {e}", file=sys.stderr)
     print("\n" + studio_url(vid))
 
 

@@ -259,9 +259,8 @@ def qttr_at_match(rep: Report, names: list[str], today: date | None = None) -> d
     return out
 
 
-def youtube_text(rep: Report, m: MatchResult, qttr: dict[str, int | None], own: str = "") -> tuple[str, str]:
-    """Title and description of the video. The side with the player `own`
-    comes last, like in "TTC Rauental - TV Neuweier Vater (1772) - Paul (1672)"."""
+def video_names(m: MatchResult, qttr: dict[str, int | None], own: str = "") -> tuple[list[str], str]:
+    """All players and "Vater (1772) - Paul (1672)"; the side with the player `own` comes last."""
     words = own.casefold().replace(",", " ").split()
     first, second = m.home, m.away
     if words and any(all(w in p.casefold() for w in words) for p in m.home):
@@ -269,8 +268,14 @@ def youtube_text(rep: Report, m: MatchResult, qttr: dict[str, int | None], own: 
 
     def side(names: list[str]) -> str:
         return "/".join(n.split()[-1] + (f" ({qttr[n]})" if qttr.get(n) else "") for n in names)
-    title = _clean(f"{rep.home_team} - {rep.away_team} {side(first)} - {side(second)}")
-    lines = [n + (f" (QTTR {qttr[n]})" if qttr.get(n) else "") for n in first + second]
+    return first + second, f"{side(first)} - {side(second)}"
+
+
+def youtube_text(rep: Report, m: MatchResult, qttr: dict[str, int | None], own: str = "") -> tuple[str, str]:
+    """Title and description of the video, like "TTC Rauental - TV Neuweier Vater (1772) - Paul (1672)"."""
+    names, pair = video_names(m, qttr, own)
+    title = _clean(f"{rep.home_team} - {rep.away_team} {pair}")
+    lines = [n + (f" (QTTR {qttr[n]})" if qttr.get(n) else "") for n in names]
     date = ".".join(str(int(x)) for x in rep.date.split(".")) if rep.date else ""
     return title, "\n".join(x for x in [*lines, rep.season or rep.league, date] if x)
 

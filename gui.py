@@ -127,17 +127,31 @@ def title_for(cfg: dict) -> str:
     return ": ".join(p for p in parts if p)
 
 
-def free_youtube_text(cfg: dict) -> tuple[str, str]:
-    """Title and description of the video of a match without a click-tt report.
-    The player from the filter comes last, as for league matches; only last
-    names when the title gets too long for YouTube."""
+def free_sides(cfg: dict) -> list[list[str]]:
+    """The players of both sides; the player from the filter comes last, as for league matches."""
     sides = [[n.strip() for n in cfg.get(k, "").split("/") if n.strip()] for k in ("top", "bottom")]
     if any(plays_in(n, cfg.get("player_filter", "")) for n in sides[0]):
         sides.reverse()
+    return sides
+
+
+def pair_text(sides: list[list[str]], short: bool) -> str:
+    return " - ".join("/".join(n.split()[-1] if short else n for n in side) for side in sides if side)
+
+
+def free_thumbnail_lines(cfg: dict) -> tuple[str, str, str]:
+    """Top, middle and bottom line of the thumbnail of a match without a click-tt report."""
+    event, game = cfg.get("event", "").strip(), cfg.get("game", "").strip()
+    return event or game, game if event else "", pair_text(free_sides(cfg), True)
+
+
+def free_youtube_text(cfg: dict) -> tuple[str, str]:
+    """Title and description of the video of a match without a click-tt report;
+    only last names when the title gets too long for YouTube."""
+    sides = free_sides(cfg)
 
     def title(short: bool) -> str:
-        pair = " - ".join("/".join(n.split()[-1] if short else n for n in side) for side in sides if side)
-        return ", ".join(x for x in (title_for(cfg), pair) if x)
+        return ", ".join(x for x in (title_for(cfg), pair_text(sides, short)) if x)
     head = title(False) if len(title(False)) <= 100 else title(True)
     lines = [*sides[0], *sides[1], cfg.get("event", "").strip(), cfg.get("game", "").strip()]
     return head, "\n".join(x for x in lines if x)
@@ -769,6 +783,10 @@ GAME_KEYS = ("match_type", "report_url", "report_match", "event", "game", "top",
              "auto_colors", "set_scores", "first_server", "best_of", "points", "output", "warmth", "tint")
 
 
+def thumbnail_path(video: str) -> Path:
+    return Path(video).with_suffix(".thumbnail.jpg")
+
+
 def game_path(video: str) -> Path:
     return Path(video).with_suffix(".ttcut.game.json")
 
@@ -1041,6 +1059,7 @@ def main() -> None:
     ttk.Checkbutton(league, text="Gast oben im Scoreboard", variable=swap,
                     command=lambda: apply_match()).grid(row=3, column=1, sticky="w")
     ttk.Button(league, text="YouTube…", command=lambda: youtube_window()).grid(row=3, column=3, sticky="w")
+    ttk.Button(league, text="Vorschaubild…", command=lambda: youtube_window(True)).grid(row=3, column=2, sticky="e", padx=4)
     league.columnconfigure(1, weight=1)
 
     other = ttk.Frame(fm)
@@ -1048,7 +1067,8 @@ def main() -> None:
     ttk.Entry(other, textvariable=v["event"]).grid(row=0, column=1, sticky="ew", padx=4)
     ttk.Label(other, text="Runde / Spiel:").grid(row=1, column=0, sticky="w")
     ttk.Entry(other, textvariable=v["game"]).grid(row=1, column=1, sticky="ew", padx=4)
-    ttk.Button(other, text="YouTube…", command=lambda: youtube_window()).grid(row=1, column=2, sticky="w")
+    ttk.Button(other, text="YouTube…", command=lambda: youtube_window()).grid(row=1, column=2, sticky="ew")
+    ttk.Button(other, text="Vorschaubild…", command=lambda: youtube_window(True)).grid(row=0, column=2, sticky="ew")
     other.columnconfigure(1, weight=1)
 
     common = ttk.Frame(fm)
@@ -1737,13 +1757,13 @@ def main() -> None:
         show(pos[0])
 
     # ---- title and description for YouTube, for league matches with the QTTR values of the players
-    def youtube_window():
+    def youtube_window(only_picture: bool = False):
         if v["match_type"].get() != "league":
-            youtube_for(None, None)
+            youtube_for(None, None, only_picture)
             return
         i = match_box.current()
         if state["report"] is not None and i >= 0:
-            youtube_for(state["report"], state["matches"][i])
+            youtube_for(state["report"], state["matches"][i], only_picture)
             return
         # after a restart: the match of the last time, without touching the settings of the main window
         url, label = v["report_url"].get().strip(), v["game"].get().strip()
@@ -1758,13 +1778,14 @@ def main() -> None:
                 m = next((m for m in rep.matches if m.label == label), None)
                 if m is None:
                     raise ValueError(f"Spiel {label} steht nicht in diesem Bericht, bitte „Spielbericht laden“")
-                q.put(("call", lambda: youtube_for(rep, m)))
+                q.put(("call", lambda: youtube_for(rep, m, only_picture)))
             except Exception as e:  # noqa: BLE001
                 q.put(("error", f"Spielbericht konnte nicht geladen werden: {e}"))
         threading.Thread(target=work, daemon=True).start()
 
-    def youtube_for(rep, m):
-        """rep and m: click-tt report and match, None for other matches."""
+    def youtube_for(rep, m, only_picture: bool = False):
+        """rep and m: click-tt report and match, None for other matches.
+        only_picture: just the window for the thumbnail, e.g. for a video that is on YouTube already."""
         own = v["player_filter"].get().strip()
         win = tk.Toplevel(root)
         win.title(f"YouTube – {m.label if m else title_for(current()) or 'Spiel'}")
@@ -1812,8 +1833,17 @@ def main() -> None:
             count.configure(text=f"{n} von 100 Zeichen" + (" – zu lang für YouTube" if n > 100 else ""))
         title.trace_add("write", show_count)
 
+        lines = [tk.StringVar() for _ in range(3)]           # of the thumbnail: top, middle, bottom
+        proposed = ["", "", ""]
+
         def fill(*_):
             q_now = {n: int(x.get()) if x.get().strip().isdigit() else None for n, x in values.items()}
+            texts = (f"{rep.home_team} - {rep.away_team}", "", report.video_names(m, q_now, own)[1]) if m else \
+                free_thumbnail_lines(current())
+            for i, text in enumerate(texts):
+                if lines[i].get() == proposed[i]:            # not changed by hand
+                    lines[i].set(text)
+                proposed[i] = text
             t, d = report.youtube_text(rep, m, q_now, own) if m else free_youtube_text(current())
             title.set(t)
             desc.delete("1.0", "end")
@@ -1843,6 +1873,8 @@ def main() -> None:
                 missing = [n for n, (val, _) in found.items() if not val]
                 info.configure(text=err or ("Nicht gefunden: " + ", ".join(missing) if missing else
                                             "Werte von mytischtennis.de, hier änderbar."))
+                if only_picture and (err or missing):    # nobody sees the label
+                    log(info.cget("text") + " Bitte im Vorschaubild von Hand ergänzen.")
             q.put(("call", apply))
         if m:
             threading.Thread(target=work, daemon=True).start()
@@ -1869,12 +1901,70 @@ def main() -> None:
         ttk.Button(fu, text="…", width=3, command=lambda: v["youtube_client"].set(filedialog.askopenfilename(
             parent=win, title="client_secret….json aus der Google Cloud Console", filetypes=[("JSON", "*.json")])
             or v["youtube_client"].get())).grid(row=1, column=2)
+        picture = tk.StringVar()                             # empty: YouTube takes a frame itself
+        if file.get().strip() and thumbnail_path(file.get().strip()).is_file():
+            picture.set(str(thumbnail_path(file.get().strip())))
+        ttk.Label(fu, text="Vorschaubild:").grid(row=2, column=0, sticky="w")
+        ttk.Entry(fu, textvariable=picture).grid(row=2, column=1, sticky="ew", padx=4)
+        ttk.Button(fu, text="…", width=3, command=lambda: picture.set(filedialog.askopenfilename(
+            parent=win, title="Vorschaubild", filetypes=[("Bilder", "*.jpg *.jpeg *.png")])
+            or picture.get())).grid(row=2, column=2)
+        ttk.Button(fu, text="Erstellen…", command=lambda: thumbnail_window(win, lines, file.get().strip(), picture)).grid(
+            row=2, column=3, padx=(4, 0))
+        ttk.Label(fu, text="Playlist:").grid(row=3, column=0, sticky="w")
+        lists: list = []                                     # (id, title)
+        no_list = "keine"
+        list_box = ttk.Combobox(fu, values=[no_list], state="readonly")
+        list_box.set(no_list)
+        list_box.grid(row=3, column=1, sticky="ew", padx=4)
+        list_btn = ttk.Button(fu, text="Laden", command=lambda: load_lists(True))
+        list_btn.grid(row=3, column=2, columnspan=2, sticky="ew")
+
+        def load_lists(asked: bool):
+            """asked: with the button, then the browser may open for the permission."""
+            import youtube
+            if up["busy"]:
+                return
+            try:
+                client = youtube.load_client(Path(v["youtube_client"].get()))
+            except RuntimeError as e:
+                if asked:
+                    messagebox.showerror("Playlisten", str(e), parent=win)
+                return
+            if not asked and not youtube.playlists_allowed(client):
+                return
+            list_btn.configure(state="disabled")
+            up["stop"] = False                               # of an upload cancelled before
+            before = str(up_btn.cget("state"))               # disabled when already uploaded
+            up_btn.configure(state="disabled")               # not two logins at the same time
+            up_lbl.configure(text="Playlisten werden geladen … beim ersten Mal öffnet sich der Browser für die Erlaubnis.")
+
+            def fetch():
+                found, msg = None, ""
+                try:
+                    found = youtube.playlists(client, lambda: up["stop"], may_login=asked)
+                    msg = f"{len(found)} Playlisten geladen."
+                except youtube.Cancelled:
+                    msg = "Abgebrochen."
+                except Exception as e:  # noqa: BLE001
+                    msg = f"Playlisten nicht geladen: {e}"
+
+                def show():
+                    list_btn.configure(state="normal")
+                    up_btn.configure(state=before)
+                    up_lbl.configure(text=msg)
+                    if found is not None:
+                        lists[:] = found
+                        list_box.configure(values=[no_list, *(name for _, name in found)])
+                        list_box.current(0)
+                post(show)
+            threading.Thread(target=fetch, daemon=True).start()
         up_btn = ttk.Button(fu, text="Hochladen", command=lambda: begin())
-        up_btn.grid(row=2, column=0, pady=(6, 0))
+        up_btn.grid(row=4, column=0, pady=(6, 0))
         bar = ttk.Progressbar(fu, maximum=1000, style="Run.Horizontal.TProgressbar")
-        bar.grid(row=2, column=1, columnspan=2, sticky="ew", padx=4, pady=(6, 0))
+        bar.grid(row=4, column=1, columnspan=3, sticky="ew", padx=4, pady=(6, 0))
         up_lbl = ttk.Label(fu, text="Einrichtung der Zugangsdatei: siehe README, „YouTube“")
-        up_lbl.grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        up_lbl.grid(row=5, column=0, columnspan=4, sticky="w", pady=(4, 0))
 
         file.trace_add("write", lambda *_: None if up["busy"] else up_btn.configure(state="normal"))
 
@@ -1922,8 +2012,18 @@ def main() -> None:
             except RuntimeError as e:
                 messagebox.showerror("Hochladen", str(e), parent=win)
                 return
+            image = None
+            if picture.get().strip():
+                try:
+                    image = Path(picture.get().strip()).read_bytes()
+                except OSError:
+                    messagebox.showerror("Hochladen", "Das Vorschaubild gibt es nicht. Bitte neu erstellen oder das Feld "
+                                         "leeren.", parent=win)
+                    return
+            target = lists[list_box.current() - 1] if list_box.current() > 0 else None
             if not messagebox.askyesno("Hochladen", f"{path.name} ({path.stat().st_size / 1e9:.1f} GB) als privates "
-                                       f"Video hochladen?\n\n{head}", parent=win):
+                                       f"Video {'mit' if image else 'ohne'} Vorschaubild hochladen?\n\n{head}"
+                                       + (f"\n\nPlaylist: {target[1]}" if target else ""), parent=win):
                 return
             save_settings(current())
             up.update(stop=False, busy=True, part=0.0, left=None, at=time.monotonic())
@@ -1948,6 +2048,17 @@ def main() -> None:
                 try:
                     vid = youtube.upload(path, head, text, client, progress, lambda: up["stop"])
                     msg = "Hochgeladen, privat: " + youtube.studio_url(vid)
+                    if image:
+                        try:
+                            youtube.set_thumbnail(vid, image, client, lambda: up["stop"])
+                        except Exception as e:  # noqa: BLE001 - the video is there all the same
+                            msg += f"\nVorschaubild nicht gesetzt, bitte in YouTube Studio wählen: {e}"
+                    if target:
+                        try:
+                            youtube.add_to_playlist(vid, target[0], client, lambda: up["stop"])
+                            msg += f"\nPlaylist: {target[1]}"
+                        except Exception as e:  # noqa: BLE001
+                            msg += f"\nNicht in die Playlist „{target[1]}“ eingetragen: {e}"
                 except youtube.Cancelled:
                     msg = "Upload abgebrochen."
                 except Exception as e:  # noqa: BLE001
@@ -1974,6 +2085,223 @@ def main() -> None:
             reset_title()
             win.destroy()
         win.protocol("WM_DELETE_WINDOW", close)
+        if only_picture:
+            win.withdraw()
+            made = thumbnail_window(root, lines, file.get().strip(), None)
+            if made is None:
+                win.destroy()
+            else:
+                made.bind("<Destroy>", lambda e: win.destroy() if e.widget is made else None, add="+")
+            return
+        load_lists(False)
+
+    # ---- thumbnail for YouTube: a frame of the original videos with the names
+    def thumbnail_window(parent, lines, upload: str, picture):
+        """lines: variables of the three lines; upload: the video to upload; picture: gets the path of the
+        saved file; None: ask where to save it. Returns the window, None when there is no video."""
+        try:
+            from PIL import Image
+        except ImportError:
+            messagebox.showerror("Vorschaubild", "Das Python-Paket pillow fehlt.", parent=parent)
+            return
+        import thumbnail as th
+        cfg = current()
+        vids = [x for x in cfg["videos"] if Path(x).is_file()]
+        original = bool(vids)
+        if not original and Path(upload).is_file():
+            vids = [upload]
+        if not vids:
+            messagebox.showinfo("Vorschaubild", "Bitte zuerst die Videos des Spiels in die Liste laden.", parent=parent)
+            return
+        use_ffmpeg_dir(v["ffmpeg_dir"].get())
+        win = tk.Toplevel(parent)
+        win.title("Vorschaubild für YouTube")
+        win.configure(bg=colors()["bg"])
+        width = max(480, min(960, root.winfo_screenwidth() - 60, (root.winfo_screenheight() - 480) * 16 // 9))
+        cell = width // th.STRIP_COLUMNS // 2 * 2
+        st = {"places": [], "i": 0, "sec": 0.0, "frame": None, "cx": 0.5, "cy": 0.5, "gen": 0, "strip_gen": 0,
+              "load": None, "draw": None, "photo": None, "strip": None, "first": 0.0}
+        form = ttk.Frame(win, padding=(8, 8, 8, 4))
+        form.pack(fill="x")
+        form.columnconfigure(1, weight=1)
+        for r, (name, var) in enumerate(zip(("Oben:", "Mitte:", "Unten:"), lines)):
+            ttk.Label(form, text=name).grid(row=r, column=0, sticky="w")
+            ttk.Entry(form, textvariable=var).grid(row=r, column=1, columnspan=3, sticky="ew", padx=4, pady=1)
+        ttk.Label(form, text="Ballwechsel:").grid(row=3, column=0, sticky="w")
+        where = ttk.Scale(form, from_=0, to=0)
+        where.grid(row=3, column=1, sticky="ew", padx=4)
+        steps = ttk.Frame(form)
+        steps.grid(row=3, column=2, columnspan=2, sticky="w")
+        for text, by in (("◀", -1), ("▶", 1)):
+            ttk.Button(steps, text=text, width=3, command=lambda by=by: go(st["i"] + by)).pack(side="left")
+        for text, by in (("−0,2 s", -0.2), ("−0,02 s", -0.02), ("+0,02 s", 0.02), ("+0,2 s", 0.2)):
+            ttk.Button(steps, text=text, width=8, command=lambda by=by: seek(st["sec"] + by)).pack(side="left", padx=(4, 0))
+        ttk.Label(form, text="Ausschnitt:").grid(row=4, column=0, sticky="w")
+        zoom = ttk.Scale(form, from_=1.0, to=3.0, value=1.0, command=lambda _x: redraw())
+        zoom.grid(row=4, column=1, sticky="ew", padx=4)
+        ttk.Label(form, text="Ins Bild klicken: diese Stelle in die Mitte (bei vergrößertem Ausschnitt)",
+                  style="Muted.TLabel").grid(row=4, column=2, columnspan=2, sticky="w")
+        info = ttk.Label(form, text="lade …")
+        info.grid(row=5, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        save_btn = ttk.Button(form, text="Speichern und verwenden" if picture else "Speichern unter…", command=lambda: save(), state="disabled")
+        save_btn.grid(row=5, column=3, sticky="e", pady=(4, 0))
+        pic = tk.Label(win, borderwidth=0, highlightthickness=0, bg=colors()["bg"])
+        pic.pack(padx=8)
+        strip = tk.Label(win, borderwidth=0, highlightthickness=0, bg=colors()["bg"], cursor="hand2")
+        strip.pack(padx=8, pady=8)
+
+        def post(fn):
+            q.put(("call", lambda: fn() if win.winfo_exists() else None))
+
+        def photo(img):
+            buf = io.BytesIO()
+            img.save(buf, "PNG", compress_level=1)
+            return tk.PhotoImage(data=base64.b64encode(buf.getvalue()).decode("ascii"))
+
+        def result():
+            img = th.crop(st["frame"], float(zoom.get()), st["cx"], st["cy"])
+            if cfg["scoreboard"] and original:           # as in the finished video
+                img = graded(img, boost_percent(cfg, "saturation"), boost_percent(cfg, "contrast"),
+                             balance_percent(cfg, "warmth"), balance_percent(cfg, "tint"))
+            return th.draw_text(img, *(x.get() for x in lines))
+
+        def draw():
+            st["draw"] = None
+            if st["frame"] is not None:
+                st["photo"] = photo(result().resize((width, width * 9 // 16)))
+                pic.configure(image=st["photo"])
+
+        def redraw(*_):
+            if st["draw"] is None:
+                st["draw"] = win.after(40, draw)
+
+        def seek(sec: float):
+            """Show the frame at this second of the current video."""
+            if not st["places"]:
+                return
+            st["sec"] = max(0.0, sec)
+            st["gen"] += 1
+            gen, sec, path = st["gen"], st["sec"], st["places"][st["i"]][0]
+            save_btn.configure(state="disabled")         # until the frame that will be saved is shown
+
+            def work():
+                frame = None
+                text = f"{Path(path).name}  {int(sec // 60)}:{sec % 60:05.2f}"
+                try:
+                    frame = Image.open(io.BytesIO(grab_png(path, sec, 2560))).convert("RGB")
+                except Exception as e:  # noqa: BLE001
+                    text = f"Fehler: {e}"
+
+                def apply():
+                    if gen != st["gen"]:
+                        return
+                    if not original:
+                        text_now = text + "  (Originalvideos nicht gefunden, Bild aus dem fertigen Video)"
+                    else:
+                        text_now = text
+                    info.configure(text=text_now)
+                    if frame is not None:
+                        st["frame"] = frame
+                        save_btn.configure(state="normal")
+                        redraw()
+                post(apply)
+            threading.Thread(target=work, daemon=True).start()
+
+        def go(i: int):
+            """Another rally: the frames around its serve to choose from, and the usual moment of the toss."""
+            if not st["places"]:
+                return
+            st["i"] = i = min(max(0, i), len(st["places"]) - 1)
+            if round(float(where.get())) != i:
+                where.configure(value=i)
+            path, start = st["places"][i]
+            st["strip_gen"] += 1
+            gen, first = st["strip_gen"], start + th.STRIP_FIRST
+            st["strip"] = None
+            strip.configure(image="")
+            seek(start + th.SERVE)
+
+            def work():
+                try:
+                    png = th.grab_strip(path, first, cell, **NO_WINDOW)
+                except Exception:  # noqa: BLE001 - the frame above tells what is wrong
+                    return
+
+                def apply():
+                    if gen == st["strip_gen"]:
+                        st["first"] = first
+                        st["strip"] = tk.PhotoImage(data=base64.b64encode(png).decode("ascii"))
+                        strip.configure(image=st["strip"])
+                post(apply)
+            threading.Thread(target=work, daemon=True).start()
+
+        def slide(value):
+            i = round(float(value))
+            if st["load"] is not None:
+                win.after_cancel(st["load"])
+                st["load"] = None
+            if i != st["i"]:
+                st["load"] = win.after(250, lambda: go(i))      # when the slider rests
+        where.configure(command=slide)
+
+        def choose(e):
+            if st["strip"] is not None:
+                col, row = min(e.x // cell, th.STRIP_COLUMNS - 1), min(e.y // (cell * 9 // 16), th.STRIP_ROWS - 1)
+                seek(st["first"] + (row * th.STRIP_COLUMNS + col) * th.STRIP_STEP)
+        strip.bind("<Button-1>", choose)
+
+        def centre(e):
+            f = st["frame"]
+            if f is not None:
+                x0, y0, x1, y1 = th.crop_box(*f.size, float(zoom.get()), st["cx"], st["cy"])
+                st["cx"] = (x0 + (x1 - x0) * e.x / width) / f.width
+                st["cy"] = (y0 + (y1 - y0) * e.y / (width * 9 // 16)) / f.height
+                redraw()
+        pic.bind("<Button-1>", centre)
+
+        def save():
+            target = thumbnail_path(upload or vids[0])
+            if picture is None:
+                chosen = filedialog.asksaveasfilename(
+                    parent=win, title="Vorschaubild speichern", defaultextension=".jpg", initialfile=target.name,
+                    initialdir=str(target.parent) if target.parent.is_dir() else None,
+                    filetypes=[("JPEG", "*.jpg"), ("PNG", "*.png")])
+                if not chosen:
+                    return
+                target = Path(chosen)
+            try:
+                result().save(target, quality=92)
+            except (OSError, ValueError) as e:           # ValueError: unknown extension
+                messagebox.showerror("Vorschaubild", f"Nicht gespeichert: {e}", parent=win)
+                return
+            if picture is not None:
+                picture.set(str(target))
+            log(f"Vorschaubild: {target}")
+            win.destroy()
+
+        def find():
+            places = [(x, a) for x in vids for a in (th.rally_starts(x, cfg["detector"]) if original else [])]
+            if not places:                               # not analysed yet: every 10 seconds
+                for x in vids:
+                    try:
+                        places += [(x, float(a)) for a in range(0, max(1, int(video_duration(x)) - 3), 10)]
+                    except Exception:  # noqa: BLE001
+                        places.append((x, 0.0))
+
+            def apply():
+                st["places"] = places
+                where.configure(to=len(places) - 1)
+                go(len(places) // 2)
+            post(apply)
+        threading.Thread(target=find, daemon=True).start()
+        traces = [(x, x.trace_add("write", redraw)) for x in lines]
+
+        def closed(e):
+            if e.widget is win:
+                for var, trace in traces:
+                    var.trace_remove("write", trace)
+        win.bind("<Destroy>", closed)
+        return win
 
     # ---- speed of the graphics card: decoding, encoders, scoreboard
     def speed_window():
