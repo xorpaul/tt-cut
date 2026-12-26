@@ -70,7 +70,7 @@ All notable changes to this project are documented in this file. The format is b
 - `ball.py`: follows the ball to see who won a rally, when the score is guessed: the player on whose half of the table it bounced last loses the rally. The table is found by its lines and the net, for a camera behind one of the corners of the table, and checked with the ball (it has to bounce on one half after the other). It runs in the background of "Schnitt prüfen…" and before cutting, with percent and remaining time, can be cancelled (what is done counts), and its result is kept in `<video>.ttcut.ball.json`; only rallies that were added or moved are looked at again. Decoded on the graphics card with `--hwaccel cuda`; what the card cannot read is read by the processor, and what cannot be read at all is tried again next time. Needs a video with about 60 frames per second, otherwise the winners are guessed from the poses as before. `--no-ball` or the checkbox in the GUI turns it off; `python ball.py VIDEO` draws the table and the bounces it found.
 - Sound: `--dehum` or "Brummen entfernen" in the GUI takes away hum below 80 Hz (ventilation, motors) and leaves the high tones as they are.
 - GUI: "YouTube…" with title, description and upload also for Firmenrunde, tournaments and free matches; the title is made of event, round and players.
-- GUI: the details of a match (kind, report, event, names, sides, colours, set scores, first server, points, output file) are kept next to its videos in `<video>.ttcut.game.json` and are there again when the video is added to an empty list.
+- GUI: the details of a match (kind, report, event, names, sides, colours, set scores, first server, points) are kept next to its videos in `<video>.ttcut.game.json` and are there again when the video is added to an empty list.
 - GUI: the progress bars are blue while something is going on and turn green when everything is done, also for the YouTube upload.
 - Debug logs: a summary at the end with size, length and bit rate of the originals and the result, duration, MB/s, fps and load of processor and NVIDIA card for every step (burning in also per set), how long the sound alone takes, and the whole duration.
 - White balance for the burnt-in video: sliders "Wärme" and "Tönung" in the preview, or a click on something white or grey (`--warmth`, `--tint`). It is kept with the details of the match.
@@ -79,6 +79,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- GUI: the output file is reset to `schnitt.mp4` in the folder of the first video whenever videos are added to an empty list, and the file chooser opens in the folder of the videos. It is no longer kept with the details of the match.
 - Score without a scoreboard: the sets are divided by the changes of ends also when the last sets are in another video, and the camera may stand at the other end of the table there. Before, the names were swapped in such a video.
 - Review: the browser plays the original video at once. A small copy is made only with the button "Kleine Kopie erstellen", for videos the browser cannot play, and in the background to read a scoreboard.
 - Review: while the copy for the browser is made, the page shows frames per second, speed and remaining time, also for all videos together.

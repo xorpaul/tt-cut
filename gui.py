@@ -780,7 +780,7 @@ def load_settings() -> dict:
 
 # what belongs to one match and is kept next to its videos
 GAME_KEYS = ("match_type", "report_url", "report_match", "event", "game", "top", "bottom", "top_color", "bottom_color",
-             "auto_colors", "set_scores", "first_server", "best_of", "points", "output", "warmth", "tint")
+             "auto_colors", "set_scores", "first_server", "best_of", "points", "warmth", "tint")
 
 
 def thumbnail_path(video: str) -> Path:
@@ -795,8 +795,6 @@ def save_game(cfg: dict, swap: bool = False) -> None:
     """Keep the details of the match next to each of its videos."""
     for video in cfg["videos"]:
         d = {k: cfg[k] for k in GAME_KEYS}
-        if d["output"] and Path(d["output"]).parent == Path(video).parent:
-            d["output"] = Path(d["output"]).name                 # still right when the folder is moved
         d.update(swap=swap, videos=[Path(x).name for x in cfg["videos"]])
         game_path(video).write_text(json.dumps(d, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -813,9 +811,6 @@ def load_game(videos: list[str]) -> dict | None:
         out = {k: d[k] for k in GAME_KEYS if type(d.get(k)) is type(DEFAULTS[k])}
         if out.get("match_type", "free") not in MATCH_TYPES:
             del out["match_type"]
-        if out.get("output"):
-            path = Path(video).parent / out["output"]            # an absolute path stays as it is
-            out["output"] = str(path if path.parent.is_dir() else Path(video).with_name(path.name))
         names = d.get("videos")
         out["videos"] = [x for x in names if isinstance(x, str)] if isinstance(names, list) else []
         out["swap"] = d.get("swap") is True
@@ -959,11 +954,11 @@ def main() -> None:
                 f" Zum Spiel gehören auch: {', '.join(missing)}" if missing else ""))
         elif first and files and (v["top"].get() or v["bottom"].get()):
             log("Für dieses Video sind noch keine Spieldetails gespeichert, es stehen noch die vom letzten Spiel da: "
-                "bitte prüfen, auch die Ausgabedatei.")
+                "bitte prüfen.")
         elif game and any(game.get(k, "") != v[k].get() for k in ("event", "game", "top", "bottom")):
             log("Zu den neuen Videos sind andere Spieldetails gespeichert. Zum Laden erst alle Videos aus der Liste "
                 "entfernen und diese dann neu hinzufügen.")
-        if files and not v["output"].get():
+        if files and (first or not v["output"].get()):        # a new match never keeps the output of the last one
             v["output"].set(str(Path(files[0]).with_name("schnitt.mp4")))
 
     def show_game(game: dict):
@@ -1009,9 +1004,15 @@ def main() -> None:
     fo.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(6, 0))
     ttk.Label(fo, text="Ausgabe:").pack(side="left")
     ttk.Entry(fo, textvariable=v["output"]).pack(side="left", fill="x", expand=True, padx=4)
-    ttk.Button(fo, text="…", width=3, command=lambda: v["output"].set(
-        filedialog.asksaveasfilename(defaultextension=".mp4", filetypes=[("MP4", "*.mp4")]) or v["output"].get())
-    ).pack(side="left")
+
+    def pick_output():
+        old = Path(v["output"].get() or "schnitt.mp4")
+        folder = Path(videos.get(0)).parent if videos.size() else old.parent
+        f = filedialog.asksaveasfilename(defaultextension=".mp4", filetypes=[("MP4", "*.mp4")], initialfile=old.name,
+                                         initialdir=str(folder) if folder.is_dir() else None)
+        if f:
+            v["output"].set(f)
+    ttk.Button(fo, text="…", width=3, command=pick_output).pack(side="left")
     fsnd = ttk.Frame(fv)
     fsnd.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(6, 0))
     ttk.Label(fsnd, text="Ton:").pack(side="left")
