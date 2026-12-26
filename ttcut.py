@@ -158,14 +158,171 @@ def environment_info() -> dict:
     return info
 
 
-def run_ffmpeg(cmd: list[str], **kw) -> None:
-    """Run ffmpeg, put its error output into the logs and fail with it."""
-    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", **kw)
+QUIET = {"creationflags": 0x08000000} if os.name == "nt" else {}    # CREATE_NO_WINDOW
+
+
+def gpu_load() -> dict | None:
+    """Load in percent of the parts of the graphics card, None without NVIDIA."""
+    keys = {"encoder": "utilization.encoder", "decoder": "utilization.decoder", "gpu": "utilization.gpu",
+            "clock": "clocks.video", "max_clock": "clocks.max.video"}
+    # clocks.max.video and the encoder load are unknown to some drivers: then ask for less
+    for names in (list(keys), ["encoder", "decoder", "gpu", "clock"], ["gpu", "clock"]):
+        try:
+            r = subprocess.run(["nvidia-smi", "--query-gpu=name," + ",".join(keys[n] for n in names),
+                                "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10, **QUIET)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if r.returncode == 0 and r.stdout.strip():
+            name, *vals = [x.strip() for x in r.stdout.strip().splitlines()[0].split(",")]
+            return {"name": name, **{n: int(x) for n, x in zip(names, vals) if x.isdigit()}}
+    return None
+
+
+def cpu_seconds(proc=None) -> float | None:
+    """Processor time: on Windows of this finished process, else of all finished children."""
+    try:
+        if os.name != "nt":
+            import resource
+            r = resource.getrusage(resource.RUSAGE_CHILDREN)
+            return r.ru_utime + r.ru_stime
+        if proc is None:
+            return 0.0
+        import ctypes
+        t = [ctypes.c_ulonglong() for _ in range(4)]             # created, ended, kernel, user in 100 ns
+        ok = ctypes.windll.kernel32.GetProcessTimes(ctypes.c_void_p(int(proc._handle)), *(ctypes.byref(x) for x in t))
+        return (t[2].value + t[3].value) / 1e7 if ok else None
+    except Exception:  # noqa: BLE001 - only for the log
+        return None
+
+
+class Step:
+    """Measures one step of a run for the debug logs: duration, load of the
+    computer and what is added to `info` (bytes, media_s, fps ...)."""
+    done: list[dict] = []
+
+    def __init__(self, name: str, **info):
+        self.name, self.info = name, info
+        self.over = threading.Event()
+        self.loads: list[dict] = []
+
+    def watch(self) -> None:
+        try:
+            import psutil                        # comes with ultralytics
+            psutil.cpu_percent()
+        except Exception:  # noqa: BLE001
+            psutil = None
+        gpu = True
+        while not self.over.wait(2):
+            one = {"cpu": psutil.cpu_percent()} if psutil else {}
+            if gpu:
+                load = gpu_load()
+                gpu = load is not None
+                one.update({k: x for k, x in (load or {}).items() if k in ("encoder", "decoder", "gpu")})
+            self.loads.append(one)
+
+    def __enter__(self):
+        self.t0 = time.time()
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, kind, *_) -> None:
+        sec = time.time() - self.t0
+        self.over.set()
+        self.thread.join(1)
+        d = {"step": self.name, "seconds": round(sec, 2), "ok": kind is None, **self.info}
+        if d.get("bytes") and d["ok"]:
+            d["mb_per_s"] = round(d["bytes"] / 1e6 / max(0.01, sec), 1)
+        if d.get("media_s") and d["ok"]:
+            d["realtime"] = round(d["media_s"] / max(0.01, sec), 2)
+        loads = list(self.loads)
+        for k in ("cpu", "encoder", "decoder", "gpu"):
+            vals = [x[k] for x in loads if k in x]
+            if vals:
+                d[f"{k}_load"] = {"mean": round(sum(vals) / len(vals)), "max": round(max(vals))}
+        Step.done.append(d)
+        REP.event("step", **d)
+
+
+def media_info(path: Path) -> dict:
+    """Size, length, bit rates and formats of a video for the logs."""
+    d: dict = {"file": path.name}
+    try:
+        d["bytes"] = path.stat().st_size
+        info = json.loads(subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration,bit_rate:stream=codec_type,codec_name,profile,"
+             "width,height,pix_fmt,avg_frame_rate,bit_rate,sample_rate,channels", "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=60, check=True).stdout)
+        d["seconds"] = round(float(info["format"]["duration"]), 2)
+        for st in info["streams"]:
+            if st.get("codec_type") in ("video", "audio") and st["codec_type"] not in d:
+                d[st["codec_type"]] = {k: x for k, x in st.items() if k != "codec_type"}
+    except Exception as e:  # noqa: BLE001 - only for the log
+        d["error"] = str(e)
+    return d
+
+
+def media_text(d: dict) -> str:
+    def mbit(st: dict) -> float:
+        return int(st["bit_rate"]) / 1e6 if str(st.get("bit_rate", "")).isdigit() else 0.0
+    out = [f"{d['file']}: {d.get('bytes', 0) / 1e9:.2f} GB", fmt_eta(d.get("seconds"))]
+    v, a = d.get("video"), d.get("audio")
+    if v:
+        num, _, den = v.get("avg_frame_rate", "0/1").partition("/")
+        fps = float(num) / float(den) if den.isdigit() and int(den) else 0.0
+        out.append(f"{v.get('codec_name')} {v.get('width')}x{v.get('height')} {v.get('pix_fmt')} {fps:.2f} fps {mbit(v):.0f} Mbit/s")
+    if a:
+        out.append(f"Ton {a.get('codec_name')} {a.get('channels')} Kanäle {1000 * mbit(a):.0f} kbit/s")
+    return ", ".join(out)
+
+
+def summary(videos: list[Path], output: Path, started: float) -> None:
+    """All measured steps, the files and the whole duration, at the end of both logs."""
+    total = time.time() - started
+    src = [media_info(v) for v in videos]
+    wrote = [d for d in Step.done if d["step"] in ("Zusammenfügen", "Einbrennen")]
+    out = media_info(output) if wrote and all(d["ok"] for d in Step.done) and output.is_file() else None
+    REP.event("summary", seconds=round(total, 1), sources=src, output=out, steps=Step.done)
+    lines = [f"--- Zusammenfassung, Gesamtdauer {fmt_eta(total)} ---", *("Original  " + media_text(d) for d in src)]
+    if out:
+        lines.append("Ergebnis  " + media_text(out))
+    names = {"cpu": "Prozessor", "encoder": "Video Encode", "decoder": "Video Decode", "gpu": "GPU"}
+    for d in Step.done:
+        t = [f"{d['step']}{' ' + d['file'] if d.get('file') else ''}: {d['seconds']:.1f} s"]
+        t += [f"{d['bytes'] / 1e9:.2f} GB, {d['mb_per_s']:.0f} MB/s"] if d.get("mb_per_s") else []
+        t += [f"{d['fps']:.0f} fps"] if d.get("fps") else []
+        t += [f"{d['realtime']:.2f}x Echtzeit"] if d.get("realtime") else []
+        t += [f"ffmpeg {d['cpu_s'] / max(0.01, d['seconds']):.1f} Kerne"] if d.get("cpu_s") else []
+        t += [f"Ton allein etwa {d['sound_s']:.0f} s"] if d.get("sound_s") else []
+        t += [f"{what} {d[k + '_load']['mean']} %" for k, what in names.items() if f"{k}_load" in d]
+        t += [str(d["note"])] if d.get("note") else []
+        lines.append(("" if d["ok"] else "ABGEBROCHEN ") + ", ".join(t))
+        for part in d.get("parts", []):
+            lines.append(f"    {part['name']}: {part['seconds']:.1f} s"
+                         + (f", {part['realtime']:.2f}x Echtzeit" if part.get("realtime") else "")
+                         + (f", {part['bytes'] / 1e9:.2f} GB" if part.get("bytes") else ""))
+    print("\n".join(lines), file=sys.stderr)
+
+
+def run_ffmpeg(cmd: list[str], **kw) -> float | None:
+    """Run ffmpeg, put its error output into the logs and fail with it.
+    Returns the processor time it took."""
+    before = cpu_seconds()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", **kw)
+    try:
+        r = subprocess.CompletedProcess(cmd, None, *proc.communicate())
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    r.returncode = proc.returncode
+    after = cpu_seconds(proc)
     if r.stderr.strip():
         print(r.stderr.rstrip(), file=sys.stderr)
     if r.returncode:
         REP.event("ffmpeg_error", cmd=cmd, returncode=r.returncode, stderr=r.stderr[-4000:])
         raise subprocess.CalledProcessError(r.returncode, cmd, stderr=r.stderr)
+    return None if before is None or after is None else round(after - before, 2)
 
 
 class Watch:
@@ -890,9 +1047,10 @@ def loudness(pcm: bytes, af: str) -> float:
         raise RuntimeError(f"Lautstärke nicht messbar: {err[-300:]}") from None
 
 
-def audio_args(sound: Sound, clips: list[Path]) -> list[str]:
+def audio_args(sound: Sound, clips: list[Path], speed: dict | None = None) -> list[str]:
     """Audio codec and filters for joining the clips. Noise and loudness are
-    measured in some of the clips first."""
+    measured in some of the clips first. speed gets how fast the sound is
+    worked out, for the log."""
     if sound == Sound():
         return ["-c:a", "copy"]
     import numpy as np
@@ -935,9 +1093,16 @@ def audio_args(sound: Sound, clips: list[Path]) -> list[str]:
           file=sys.stderr)
     REP.event("audio", **asdict(sound), left=left, right=right, before=before, target=target, gain_db=round(gain, 1))
     # aresample: the clips do not end exactly with an audio frame, without it sound and picture drift apart
-    return ["-af", ",".join(["aresample=48000:async=1000", *chain, f"volume={gain:.1f}dB",
+    args = ["-af", ",".join(["aresample=48000:async=1000", *chain, f"volume={gain:.1f}dB",
                              "alimiter=limit=0.89:level=disabled", f"atrim=start_sample={late}", "asetpts=PTS-STARTPTS"]),
             "-c:a", "aac", "-b:a", "256k"]
+    if speed is not None:                        # how long would the sound alone take? 30 s are enough to know
+        bit = some[:30 * 48000 * 8]
+        t0 = time.time()
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0",
+                        *args, "-f", "null", "-"], input=bit, capture_output=True)
+        speed["sound_realtime"] = round(len(bit) / 384000 / max(0.01, time.time() - t0), 1)
+    return args
 
 
 def audio_channels(path: Path) -> int:
@@ -1443,11 +1608,13 @@ def cut(plans: list[SetPlan], output: Path, keep_clips: bool, overlay=None, titl
         n_clips = sum(len(pl.segments) for pl in plans)
         size = expected_bytes(plans)
         todo = [(n, plan, s, e) for n, plan in enumerate(plans, 1) for s, e in plan.segments]
-        with Watch("cut", size, lambda: tmp.glob("*_????.mp4")) as watch:
+        per_file: dict[str, dict] = {}
+        with Step("Schneiden") as step, Watch("cut", size, lambda: tmp.glob("*_????.mp4")) as watch:
             for i, (n, plan, s, e) in enumerate(todo):
                 if i == 0 or todo[i - 1][0] != n:
                     set_start = pos
                 clip = tmp / f"{plan.video.stem}_{len(clips):04d}.mp4"
+                t0 = time.time()
                 run_ffmpeg(["ffmpeg", "-v", "error", "-y", "-ss", f"{s:.3f}", "-to", f"{e:.3f}",
                             "-i", str(plan.video), "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
                             "-avoid_negative_ts", "make_zero", "-write_tmcd", "0", str(clip)])
@@ -1457,6 +1624,11 @@ def cut(plans: list[SetPlan], output: Path, keep_clips: bool, overlay=None, titl
                 d = media_duration(clip)
                 clip_map.append(Clip(plan.video, s, e, pos, pos + d))
                 pos += d
+                part = per_file.setdefault(str(plan.video), {"name": plan.video.name, "seconds": 0.0, "bytes": 0})
+                part["seconds"] += time.time() - t0
+                part["bytes"] += clip.stat().st_size
+                step.info.update(bytes=sum(x["bytes"] for x in per_file.values()), media_s=round(pos, 1),
+                                 parts=list(per_file.values()), note=f"{len(clips)} Clips")
                 if i + 1 == len(todo) or todo[i + 1][0] != n:
                     chapters.append((f"Satz {n}", set_start, pos))
         print(file=sys.stderr)
@@ -1469,10 +1641,17 @@ def cut(plans: list[SetPlan], output: Path, keep_clips: bool, overlay=None, titl
         joined = tmp / "joined.mp4" if overlay else output.resolve()
         REP.event("chapters", chapters=[{"title": t, "start": round(a, 3), "end": round(b, 3)}
                                         for t, a, b in chapters])
-        audio = audio_args(sound, clips)
+        speed: dict = {}
+        with Step("Ton messen") as step:
+            audio = audio_args(sound, clips, speed)
+            step.info["note"] = "Ton wird kopiert" if "copy" in audio else "Ton wird neu berechnet"
         # faststart writes the whole file once more: not needed for a temporary one
-        with Watch("join", sum(c.stat().st_size for c in clips), lambda: [joined]):
-            run_ffmpeg(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
+        size = sum(c.stat().st_size for c in clips)
+        with Step("Zusammenfügen", bytes=size, media_s=round(pos, 1), **speed) as step, \
+                Watch("join", size, lambda: [joined]):
+            if speed:
+                step.info["sound_s"] = round(pos / speed["sound_realtime"], 1)
+            step.info["cpu_s"] = run_ffmpeg(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(lst),
                         "-f", "ffmetadata", "-i", meta.name, "-map", "0:v", "-map", "0:a?", "-map_chapters", "1",
                         *(["-metadata", f"title={title}"] if title else []),
                         "-c:v", "copy", *audio, *([] if overlay else ["-movflags", "+faststart"]), str(joined)], cwd=tmp)
@@ -1480,7 +1659,7 @@ def cut(plans: list[SetPlan], output: Path, keep_clips: bool, overlay=None, titl
             if not keep_clips:                   # already in joined.mp4: make room for the result
                 for c in clips:
                     c.unlink(missing_ok=True)
-            overlay(clip_map, joined, tmp)
+            overlay(clip_map, joined, tmp, chapters)
     except (subprocess.CalledProcessError, OSError) as e:
         code = getattr(e, "returncode", None) or -(e.errno or 0)
         if code in (-28, 228, 2 ** 32 - 28):     # ENOSPC as ffmpeg returns it on Linux and Windows
@@ -1671,9 +1850,11 @@ def plans_from_guess(plans: list[SetPlan], g: dict, p: Params, reviewed: set[Pat
     return out
 
 
-def encode_with_progress(cmd: list[str], total: float, cwd: Path) -> None:
+def encode_with_progress(cmd: list[str], total: float, cwd: Path) -> dict:
     """Run an encoding ffmpeg with -progress pipe:1 and report percent, fps,
-    speed and ETA."""
+    speed and ETA. Returns numbers for the log, with "passed": (seconds since
+    the start, time in the video)."""
+    before = cpu_seconds()
     proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                             errors="replace")
     err: list[str] = []
@@ -1682,6 +1863,7 @@ def encode_with_progress(cmd: list[str], total: float, cwd: Path) -> None:
     t_start = time.time()
     cur: dict = {}
     seen = [(t_start, 0.0)]
+    passed = [(0.0, 0.0)]
     for line in proc.stdout:
         k, _, val = line.strip().partition("=")
         cur[k] = val
@@ -1694,6 +1876,7 @@ def encode_with_progress(cmd: list[str], total: float, cwd: Path) -> None:
         speed = cur.get("speed", "").rstrip("x").strip()
         speed_f = float(speed) if speed not in ("", "N/A") else 0.0
         now = time.time()
+        passed.append((now - t_start, max(t, passed[-1][1])))
         seen = [x for x in seen if now - x[0] < 20] + [(now, t)]          # speed of the last 20 s
         rate = (t - seen[0][1]) / max(0.1, now - seen[0][0])
         eta = max(0.0, total - t) / rate if rate > 0 else None
@@ -1711,6 +1894,25 @@ def encode_with_progress(cmd: list[str], total: float, cwd: Path) -> None:
     if rc:
         REP.event("ffmpeg_error", cmd=cmd, returncode=rc, stderr="".join(err)[-4000:])
         raise subprocess.CalledProcessError(rc, cmd)
+    after = cpu_seconds(proc)
+    frames = int(cur["frame"]) if cur.get("frame", "").isdigit() else 0
+    return {"passed": passed, "frames": frames, "fps": round(frames / max(0.01, time.time() - t_start), 1),
+            "cpu_s": None if before is None or after is None else round(after - before, 2)}
+
+
+def encode_parts(chapters, passed: list[tuple[float, float]]) -> list[dict]:
+    """How long each set took to encode."""
+    def at(t: float) -> float:
+        for (w0, t0), (w1, t1) in zip(passed, passed[1:]):
+            if t <= t1:
+                return w0 + (w1 - w0) * (t - t0) / (t1 - t0) if t1 > t0 else w0
+        return passed[-1][0]
+    out = []
+    for name, a, b in chapters:
+        sec = at(b) - at(a)
+        out.append({"name": name, "seconds": round(sec, 1), "media_s": round(b - a, 1),
+                    "realtime": round((b - a) / sec, 2) if sec > 0 else None})
+    return out
 
 
 def burn_in(plans: list[SetPlan], output: Path, encoder: str, hwaccel: str, match_file: Path | None = None,
@@ -1748,7 +1950,7 @@ def burn_in(plans: list[SetPlan], output: Path, encoder: str, hwaccel: str, matc
                                          "flag": st.flag} for t, st in events])
         return BOARD_INPUT, *board_place(vw, vh, *r.size(), position)
 
-    def run(clips: list[Clip], joined: Path, tmp: Path) -> None:
+    def run(clips: list[Clip], joined: Path, tmp: Path, chapters: list[tuple[str, float, float]] = ()) -> None:
         vw, vh, total = probe_video(joined)
         layers = []
         if match:
@@ -1761,11 +1963,16 @@ def burn_in(plans: list[SetPlan], output: Path, encoder: str, hwaccel: str, matc
         what = " and ".join(w for w, on in (("scoreboard", match), ("logo", logo), ("colours", grade)) if on)
         print(f"burning in {what} with {encoder}" + (", everything on the graphics card" if fast else ""),
               file=sys.stderr)
-        encode_with_progress(["ffmpeg", "-v", "error", "-nostats", "-progress", "pipe:1", "-y",
+        with Step("Einbrennen", bytes=joined.stat().st_size, media_s=round(total, 1), encoder=encoder, on_gpu=fast,
+                  size=f"{vw}x{vh}", note=f"{encoder}, " + ("ganz auf der Grafikkarte" if fast and not grade else
+                                            "Farbe und Kontrast auf dem Prozessor" if grade else "über den Prozessor")) as step:
+            done = encode_with_progress(["ffmpeg", "-v", "error", "-nostats", "-progress", "pipe:1", "-y",
                               *burn_args(joined.name, layers, encoder, hwaccel, fast, grade),
                               "-map", "0:a?", "-map_chapters", "0", "-map_metadata", "0",
                               "-c:a", "copy", "-movflags", "+faststart", str(output.resolve())],
                              total, tmp)
+            step.info["parts"] = encode_parts(chapters, done.pop("passed"))
+            step.info.update(done, output_bytes=output.stat().st_size)
 
     return run
 
@@ -2483,6 +2690,10 @@ def main() -> None:
             traceback.print_exc()
             sys.exit(1)
         finally:
+            try:
+                summary(args.videos, args.output, REP.t0)
+            except Exception as e:  # noqa: BLE001 - the video is done, this is only for the log
+                print(f"Zusammenfassung nicht möglich: {e}", file=sys.stderr)
             REP.event("end", log_human=f"{base}.debug.log" if base else None,
                       log_json=f"{base}.debug.jsonl" if base else None)
             REP.close()
@@ -2540,8 +2751,9 @@ def cut_or_run(args, default_csv) -> None:
         csv_path = default_csv(v)
         if v in todo:
             # with a learned detector the live count would come from the rule: leave it out
-            analyze(v, load_zones(args.zones), args.model, csv_path, args.width, args.device, args.hwaccel,
-                    prog, None if p.detector else live, set_no - 1, k, todo[v])
+            with Step("Analyse", file=v.name, media_s=round(probe_video(v)[2], 1), note=f"{len(todo[v])} Keyframes"):
+                analyze(v, load_zones(args.zones), args.model, csv_path, args.width, args.device, args.hwaccel,
+                        prog, None if p.detector else live, set_no - 1, k, todo[v])
         if not csv_path.exists():
             sys.exit(f"{csv_path} missing, run 'analyze' first")
         rev = read_review(v) if args.reviewed else None
@@ -2574,9 +2786,10 @@ def cut_or_run(args, default_csv) -> None:
                       + (f" (im Spielbericht {expected[n - 1][0]}:{expected[n - 1][1]}, es gilt die Tafel)" if off else ""),
                       file=sys.stderr)
         if problems and args.guess_points:
-            g = guess_points(plans, p, {} if p.detector else load_zones(args.zones), reviewed, expected,
-                             match.best_of, match.first_server, one_set_per_video, (match.top, match.bottom),
-                             ball=None if args.no_ball else args.hwaccel)
+            with Step("Punkte schätzen", note="ohne Ball" if args.no_ball else "mit Ball"):
+                g = guess_points(plans, p, {} if p.detector else load_zones(args.zones), reviewed, expected,
+                                 match.best_of, match.first_server, one_set_per_video, (match.top, match.bottom),
+                                 ball=None if args.no_ball else args.hwaccel)
             if g["sets"]:
                 read = {pl.video: (pl, q) for pl, q in zip(plans, sets) if q}    # a scoreboard that was read counts
                 guessed = plans_from_guess(plans, g, p, reviewed)
@@ -2596,9 +2809,10 @@ def cut_or_run(args, default_csv) -> None:
     if match and args.auto_colors:
         zones = {} if p.detector else load_zones(args.zones)
         try:
-            g = g or guess_points(plans, p, zones, reviewed, expected, match.best_of, match.first_server,
-                                  one_set_per_video, (match.top, match.bottom), quiet=True)     # another score counts
-            colors = jerseys(g, p, zones)
+            with Step("Trikotfarben"):
+                g = g or guess_points(plans, p, zones, reviewed, expected, match.best_of, match.first_server,
+                                      one_set_per_video, (match.top, match.bottom), quiet=True)     # another score counts
+                colors = jerseys(g, p, zones)
         except (Exception, SystemExit) as e:  # noqa: BLE001 - the colours from the match file do as well
             print(f"Trikotfarben nicht erkannt: {e}", file=sys.stderr)
     if args.scoreboard or args.logo:

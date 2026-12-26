@@ -72,6 +72,7 @@ All notable changes to this project are documented in this file. The format is b
 - GUI: "YouTube…" with title, description and upload also for Firmenrunde, tournaments and free matches; the title is made of event, round and players.
 - GUI: the details of a match (kind, report, event, names, sides, colours, set scores, first server, points, output file) are kept next to its videos in `<video>.ttcut.game.json` and are there again when the video is added to an empty list.
 - GUI: the progress bars are blue while something is going on and turn green when everything is done, also for the YouTube upload.
+- Debug logs: a summary at the end with size, length and bit rate of the originals and the result, duration, MB/s, fps and load of processor and NVIDIA card for every step (burning in also per set), how long the sound alone takes, and the whole duration.
 
 ### Changed
 

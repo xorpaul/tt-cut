@@ -566,7 +566,8 @@ def ai_summary(jsonl: Path) -> str:
     head = ("ttcut debug log (JSON lines, per-keyframe 'frame' and 'progress' events left out; "
             f"full file: {jsonl.name}). Events: start (args, environment), plan, analyze_start/end, "
             "set (detected rallies per set, times in seconds of the source video), check (detected rallies "
-            "vs. real set scores), chapters, scoreboard, written, error, end.")
+            "vs. real set scores), chapters, scoreboard, step (duration, speed and load of one step), written, error, "
+            "summary (files, all steps, whole duration), end.")
     return head + "\n" + "\n".join(keep) + "\n"
 
 

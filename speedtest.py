@@ -18,9 +18,8 @@ import threading
 import time
 from pathlib import Path
 
-from ttcut import BOARD_INPUT, burn_args, encoder_args
+from ttcut import BOARD_INPUT, QUIET, burn_args, encoder_args, gpu_load
 
-QUIET = {"creationflags": 0x08000000} if os.name == "nt" else {}    # CREATE_NO_WINDOW
 MAX_WALL = 25.0             # seconds per test; a slow one is stopped, its speed is known by then
 CUDA_IN = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
 
@@ -34,23 +33,6 @@ def video_info(path: Path) -> dict:
     num, _, den = st["avg_frame_rate"].partition("/")
     return {"width": st["width"], "height": st["height"], "codec": st["codec_name"],
             "fps": float(num) / float(den or 1), "duration": float(info["format"]["duration"])}
-
-
-def gpu_load() -> dict | None:
-    """Load in percent of the parts of the graphics card, None without NVIDIA."""
-    keys = {"encoder": "utilization.encoder", "decoder": "utilization.decoder", "gpu": "utilization.gpu",
-            "clock": "clocks.video", "max_clock": "clocks.max.video"}
-    # clocks.max.video and the encoder load are unknown to some drivers: then ask for less
-    for names in (list(keys), ["encoder", "decoder", "gpu", "clock"], ["gpu", "clock"]):
-        try:
-            r = subprocess.run(["nvidia-smi", "--query-gpu=name," + ",".join(keys[n] for n in names),
-                                "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10, **QUIET)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if r.returncode == 0 and r.stdout.strip():
-            name, *vals = [x.strip() for x in r.stdout.strip().splitlines()[0].split(",")]
-            return {"name": name, **{n: int(x) for n, x in zip(names, vals) if x.isdigit()}}
-    return None
 
 
 def cases(video: Path, start: float, seconds: float, board: tuple[int, int], encoder: str) -> list[dict]:
