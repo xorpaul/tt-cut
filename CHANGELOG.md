@@ -36,6 +36,10 @@ All notable changes to this project are documented in this file. The format is b
 - Scoreboard: the square next to the name fades from the main colour of the jersey to black; the GUI has a colour field per player, until now it always used the default colours.
 - YouTube title and description for league matches ("YouTube…" in the GUI, `report.py --youtube`): teams, players with QTTR, league and date. The QTTR is the one of the match day when it can be known, otherwise the one from the line-up of the half season; the window says which.
 - `youtube.py`: uploads the finished video as a private video with title and description (own Google Cloud project needed, see README); the GUI offers it after burning in the scoreboard of a league match, and at any time for any video file, also after a restart.
+- Score without a hall scoreboard: if a recording begins in the middle of a set, the score can be typed in the browser before the first rally.
+- The note about a missing rally points to the place where it was probably served.
+- Jersey colours for the scoreboard are read from the video (`--auto-colors`, on by default in the GUI, singles only); a colour chosen by hand switches this off.
+- More colour and contrast against a grey veil: `--saturation`, `--contrast` (percent, only while burning in the scoreboard, which itself stays unchanged); in the GUI as sliders in the preview.
 - Logo: `--logo`, `--logo-height`, `--logo-pos` burn a picture into a corner of the video, with or without the scoreboard; in the GUI with size and corner in the preview. The channel logo `stehtischtennis.png` is the default.
 - GUI: menu "Debug" with the debug logs and a new speed test (`speedtest.py`, also next to "GPU erkennen"): measures decoding, H.264, HEVC and the scoreboard burn-in on some seconds of the video, shows the load of the graphics card and says what is slow.
 - Scoreboard: width and height are always even, whatever size is chosen.
@@ -60,9 +64,12 @@ All notable changes to this project are documented in this file. The format is b
 - `points.py`, `ttcut.py points` and `--guess-points`: works out the score without a scoreboard in the picture from the serving side of every rally, the changes of ends (jerseys, also in doubles) and the rules; finds let serves and missed rallies, compares the change of ends at 5 points in the deciding set with the calculated score, divides blocks with several rallies (players who go on quickly) where a serve is seen, without changing the cut, and lists what does not add up, also a reported result that does not match the video. Who won a rally is only a guess.
 - Review: shows the guessed score and winner of every rally, key `G` gives the point to the other player; hints at blocks in which several serves are seen. GUI: checkbox to guess the points, off by default.
 - GUI: percent and remaining time of analysis, cutting, burning in and the YouTube upload in the window title, so they can be seen in the taskbar.
+- Review: the score at the current moment in large figures below the video. It can be corrected there with + and -, points are given with the keys `1` and `2`; what was seen before stays as it is. Rallies have the jersey colour of the player who got the point.
+- Review: button "Keine Tafel im Bild: Suche abbrechen" ends the search for a scoreboard at once, in all videos of the match.
 
 ### Changed
 
+- Review: the copy for the browser is made on the NVIDIA card when `cuda` or an NVENC encoder is chosen (decoding, scaling and encoding), before only the decoding was. Without a card it takes about half the time for 1080p and two thirds for 4K, with 30 instead of 60 frames per second.
 - When there are as many set scores as videos, every video is one set (the long pause at the change of ends in the deciding set no longer splits it).
 - `run` analyses videos again whose analysis has no pose file yet.
 - `from-edit` writes no label file for source videos that are not in the edit.

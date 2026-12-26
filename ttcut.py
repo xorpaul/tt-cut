@@ -1058,7 +1058,8 @@ def write_sample(folder: Path, video: Path, truth: list[tuple[float, float]], zo
 
 def review(videos: list[Path], p: Params, zones: dict, training: Path, expected: list[tuple[int, int]],
            hwaccel: str, open_browser: bool = True, port: int = 0, names=("oben", "unten"),
-           find_board: bool = False, need_board: bool = False, guess: dict | None = None) -> str:
+           find_board: bool = False, need_board: bool = False, guess: dict | None = None,
+           encoder: str = "libx264", colors=("#41ee15", "#2e22d3"), auto_colors: bool = False) -> str:
     """Correct the detected rallies in the browser. Every change is stored in
     <video>.ttcut.review.json; videos marked as checked also get labels
     (<video>.truth.csv) and a training sample. Returns 'cut' or 'close'."""
@@ -1079,7 +1080,7 @@ def review(videos: list[Path], p: Params, zones: dict, training: Path, expected:
         rallies = old["rallies"] if old else read_labels(labels) if labels.exists() else found
         items.append({"path": v, "name": v.name, "duration": dur, "detected": found, "rallies": rallies,
                       "done": bool(old and old["done"]), "points": pts, "threshold": th,
-                      "names": list(names), "need_board": need_board, "size": (small, 2 * round(h * small / w / 2)),
+                      "names": list(names), "colors": list(colors), "need_board": need_board, "size": (small, 2 * round(h * small / w / 2)),
                       "results": [expected[videos.index(v)]] if len(expected) == len(videos) else expected,
                       "scores": [[round(r["t"], 2), round(r["score"], 3)] for r in rows],
                       "doubtful": doubtful(rows, phases, th) if det else []})
@@ -1124,16 +1125,24 @@ def review(videos: list[Path], p: Params, zones: dict, training: Path, expected:
     try:
         solve = None
         if guess:
+            seen: dict = {}                              # jersey colours, looked for once
+
             def solve(state: list[list[tuple]]) -> dict:
                 """The score for the rallies as they are on the page."""
                 import points
-                fixed = {(v, t): side for v in videos for t, side in points.read_winners(v).items()}
                 played = [[(r[0], r[1]) for r in rs if not (len(r) > 2 and r[2])] for rs in state]    # without lets
                 parts = [points.Part(v, st, True) for v, rs in zip(videos, played)
                          for st in ([rs] if len(expected) == len(videos) else split_sets(rs, p.set_gap)) if st]
-                return points.guess(parts, p, zones, guess["best_of"], expected, guess["first_server"], fixed,
-                                    len(expected) == len(videos), names, lambda t: None)
-        return serve(items, save, hwaccel_args(hwaccel), open_browser, port, find_board, solve)
+                g = points.guess(parts, p, zones, guess["best_of"], expected, guess["first_server"],
+                                 one_set_per_video=len(expected) == len(videos), names=names, log=lambda t: None,
+                                 **points.by_hand(videos))
+                if auto_colors and g["sets"] and g["sets"][0]["x_top"] is not None:
+                    who = g["sets"][0]["x_top"]
+                    if who not in seen:
+                        seen[who] = jerseys(g, p, zones)
+                    g["colors"] = [seen[who]["top"], seen[who]["bottom"]] if seen[who] else None
+                return g
+        return serve(items, save, hwaccel_args(hwaccel), open_browser, port, find_board, solve, encoder)
     finally:
         pool.shutdown()
 
@@ -1295,14 +1304,30 @@ def encoder_args(encoder: str, on_gpu: bool = False) -> list[str]:
 BOARD_INPUT = ["-f", "concat", "-safe", "0", "-i", "scoreboard.txt"]
 
 
+def grade_filter(saturation: float, contrast: float) -> str:
+    """ffmpeg filter for more colour and contrast, both in percent. The same
+    sum as graded() in gui.py. Contrast spreads around the middle grey and
+    takes the colours along, as it would in RGB."""
+    k = 1 + contrast / 100
+    c = k * (1 + saturation / 100)
+    uv = f"'clip((val-128)*{c:.4f}+128,16,240)'"
+    return f"scale=out_range=tv,format=yuv420p,lutyuv=y='clip((val-125.5)*{k:.4f}+125.5,16,235)':u={uv}:v={uv}"
+
+
 def burn_args(joined: str, layers: list[tuple[list[str], int, int]], encoder: str, hwaccel: str,
-              gpu: bool) -> list[str]:
+              gpu: bool, grade: str = "") -> list[str]:
     """ffmpeg inputs, filter and encoder to draw pictures into the video.
     layers: input arguments and position (x, y) of each picture. gpu: the
     frames never leave the graphics card (NVDEC, overlay_cuda, NVENC),
-    otherwise every frame is copied to the CPU for the overlay."""
-    graph = ["[0:v]scale_cuda=format=yuv420p[v0]"] if gpu else []
-    last = "v0" if gpu else "0:v"
+    otherwise every frame is copied to the CPU for the overlay. grade: filter
+    for the video below the pictures; only the CPU can do that, so with gpu
+    the frames make a detour."""
+    graph = []
+    if gpu:
+        graph = ["[0:v]scale_cuda=format=yuv420p" + (f",hwdownload,format=yuv420p,{grade},hwupload_cuda" if grade else "") + "[v0]"]
+    elif grade:
+        graph = [f"[0:v]{grade}[v0]"]
+    last = "v0" if graph else "0:v"
     for i, (_, x, y) in enumerate(layers, 1):
         graph.append(f"[{i}:v]scale=out_color_matrix=bt709:out_range=tv,format=yuva420p"
                      + (",hwupload_cuda" if gpu else "") + f"[p{i}]")
@@ -1527,16 +1552,33 @@ def points_from_boards(plans: list[SetPlan], expected: list[tuple[int, int]]) ->
 
 
 def guess_points(plans: list[SetPlan], p: Params, zones: dict, reviewed: set[Path], expected, best_of: int,
-                 first_server: str | None, one_set_per_video: bool, names=("oben", "unten")) -> dict:
+                 first_server: str | None, one_set_per_video: bool, names=("oben", "unten"), quiet: bool = False) -> dict:
     """The score worked out from serves, changes of ends and poses (points.py)."""
     import points
     parts = [points.Part(pl.video, pl.rallies if pl.video in reviewed else
                          padded_phases(pl.rallies, p, probe_video(pl.video)[2]), pl.video in reviewed) for pl in plans]
-    fixed = {(v, t): side for v in {pl.video for pl in plans} for t, side in points.read_winners(v).items()}
-    g = points.guess(parts, p, zones, best_of, expected, first_server, fixed, one_set_per_video, names,
-                     lambda t: print(t, file=sys.stderr))
-    REP.event("guess", **g)
+    g = points.guess(parts, p, zones, best_of, expected, first_server, one_set_per_video=one_set_per_video, names=names,
+                     log=lambda t: None if quiet else print(t, file=sys.stderr), **points.by_hand({pl.video for pl in plans}))
+    if not quiet:
+        REP.event("guess", **g)
     return g
+
+
+def jerseys(g: dict, p: Params, zones: dict) -> dict:
+    """Jersey colours for the scoreboard, see points.jersey_colors(). Never fails: they are not essential."""
+    import points
+    try:
+        colors = points.jersey_colors(g, p, zones)
+    except Exception as e:  # noqa: BLE001
+        print(f"Trikotfarben nicht erkannt: {e}", file=sys.stderr)
+        return {}
+    if colors:
+        print(f"Trikotfarben: oben {colors['top']}, unten {colors['bottom']}", file=sys.stderr)
+        REP.event("jerseys", **colors)
+    else:
+        print("Trikotfarben nicht sicher erkannt (Doppel, oder nicht klar, wer oben steht): "
+              "es bleiben die eingestellten", file=sys.stderr)
+    return colors
 
 
 def plans_from_guess(plans: list[SetPlan], g: dict, p: Params, reviewed: set[Path]) -> list[SetPlan]:
@@ -1612,14 +1654,17 @@ def encode_with_progress(cmd: list[str], total: float, cwd: Path) -> None:
 def burn_in(plans: list[SetPlan], output: Path, encoder: str, hwaccel: str, match_file: Path | None = None,
             width_ratio: float = 0.35, position: str = "tl", font: str | None = None, font_bold: str | None = None,
             title: str | None = None, sets: list[str] | None = None,
-            logo: tuple[Path, float, str] | None = None):
+            logo: tuple[Path, float, str] | None = None, grade: str = "",
+            colors: dict | None = None):
     """Returns the overlay callable for cut(): scoreboard (with match_file)
-    and/or logo (file, part of the video height, corner)."""
+    and/or logo (file, part of the video height, corner). grade: see grade_filter()."""
     from scoreboard import Renderer, board_place, load_logo, load_match
 
     match = load_match(match_file) if match_file else None
     if match and title:
         match.title = title
+    if match and colors:
+        match.top_color, match.bottom_color = colors["top"], colors["bottom"]
     if match and sets:                           # the board counts, not the reported results
         match.sets, match.set_scores = sets, None
 
@@ -1650,12 +1695,12 @@ def burn_in(plans: list[SetPlan], output: Path, encoder: str, hwaccel: str, matc
             img = load_logo(logo[0], vh, logo[1])
             img.save(tmp / "logo.png")
             layers.append((["-i", "logo.png"], *board_place(vw, vh, *img.size, logo[2])))
-        fast = encoder.endswith("_nvenc") and gpu_works(burn_args(joined.name, layers, encoder, hwaccel, True), tmp)
-        what = " and ".join(w for w, on in (("scoreboard", match), ("logo", logo)) if on)
+        fast = encoder.endswith("_nvenc") and gpu_works(burn_args(joined.name, layers, encoder, hwaccel, True, grade), tmp)
+        what = " and ".join(w for w, on in (("scoreboard", match), ("logo", logo), ("colours", grade)) if on)
         print(f"burning in {what} with {encoder}" + (", everything on the graphics card" if fast else ""),
               file=sys.stderr)
         encode_with_progress(["ffmpeg", "-v", "error", "-nostats", "-progress", "pipe:1", "-y",
-                              *burn_args(joined.name, layers, encoder, hwaccel, fast),
+                              *burn_args(joined.name, layers, encoder, hwaccel, fast, grade),
                               "-map", "0:a?", "-map_chapters", "0", "-map_metadata", "0",
                               "-c:a", "copy", "-movflags", "+faststart", str(output.resolve())],
                              total, tmp)
@@ -1951,11 +1996,26 @@ def preview(video: Path, zones: dict, at: float | None, out: Path, model_name: s
 # CLI
 # --------------------------------------------------------------------------
 
+def hex_color(s: str) -> str:
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", s):
+        raise argparse.ArgumentTypeError("colour as #rrggbb")
+    return s
+
+
 def add_hw(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--device", default="auto",
                     help="pose model device: auto (CUDA if available), cpu, cuda:0, cuda:1, ...")
     ap.add_argument("--hwaccel", default="none",
                     help="ffmpeg hardware decoding: none, cuda (NVIDIA NVDEC), auto, vaapi, d3d11va, ...")
+
+
+MAX_BOOST = 60                                   # percent
+
+
+def boost(s: str) -> float:
+    if not 0 <= (x := float(s)) <= MAX_BOOST:    # nan fails too
+        raise argparse.ArgumentTypeError(f"0 to {MAX_BOOST}")
+    return x
 
 
 def add_scoreboard(ap: argparse.ArgumentParser) -> None:
@@ -1973,6 +2033,8 @@ def add_scoreboard(ap: argparse.ArgumentParser) -> None:
     g.add_argument("--guess-points", action="store_true",
                    help="work out the score from serves, changes of ends and poses where no scoreboard was read; "
                         "who won a rally is a guess")
+    g.add_argument("--auto-colors", action="store_true",
+                   help="take the jersey colours from the video (singles; needs first_server in the match file)")
     g.add_argument("--encoder", default="libx264",
                    help="video encoder for the burn-in: libx264 (CPU), h264_nvenc / hevc_nvenc (NVIDIA)")
     g.add_argument("--scoreboard-width", type=float, default=0.35, help="width as part of the video width")
@@ -1981,6 +2043,9 @@ def add_scoreboard(ap: argparse.ArgumentParser) -> None:
     g.add_argument("--logo", type=Path, metavar="PNG", help="burn in a logo, with or without a scoreboard")
     g.add_argument("--logo-height", type=float, default=0.15, help="height as part of the video height")
     g.add_argument("--logo-pos", choices=["tl", "tr", "bl", "br"], default="br", help="corner of the logo")
+    for what, text in (("saturation", "stronger colours"), ("contrast", "more contrast, removes a grey veil")):
+        g.add_argument(f"--{what}", type=boost, default=0, metavar="PERCENT",
+                       help=f"{text}: 0 to {MAX_BOOST}, only with --scoreboard; scoreboard and logo stay as they are")
     g.add_argument("--font", help="regular font file (default: Helvetica-like system font)")
     g.add_argument("--font-bold", help="bold font file")
     if not any(a.dest == "hwaccel" for a in ap._actions):
@@ -2186,12 +2251,17 @@ def main() -> None:
     rv.add_argument("--need-board", action="store_true", help="finish only when the scoreboards are read")
     rv.add_argument("--top", default="Spieler oben", help="name of the player on top of the scoreboard")
     rv.add_argument("--bottom", default="Spieler unten", help="name of the other player")
+    for who, colour in (("top", "#41ee15"), ("bottom", "#2e22d3")):
+        rv.add_argument(f"--{who}-color", default=colour, type=hex_color, help="jersey colour, marks the points of this player")
+    rv.add_argument("--auto-colors", action="store_true", help="with --guess-points: take the jersey colours from the video")
     rv.add_argument("videos", type=Path, nargs="+", help="analysed videos")
     rv.add_argument("--zones", type=Path, default=Path("zones.json"))
     rv.add_argument("--training", type=Path, default=Path(__file__).resolve().parent / "training",
                     help="folder for the training samples of checked videos")
     rv.add_argument("--expect", help="set scores, one per video, to compare the number of rallies")
     rv.add_argument("--hwaccel", default="none", help="ffmpeg hardware decoding for the small copies")
+    rv.add_argument("--encoder", default="libx264",
+                    help="h264_nvenc or hevc_nvenc: make the small copies (always H.264) on the NVIDIA card")
     rv.add_argument("--no-browser", action="store_true", help="only print the address")
     rv.add_argument("--port", type=int, default=0)
     rv.add_argument("--events", action="store_true")
@@ -2298,7 +2368,8 @@ def main() -> None:
         action = review(args.videos, params_from(args), det["zones"] if det else load_zones(args.zones), args.training,
                         parse_set_scores(args.expect) if args.expect else [], args.hwaccel, not args.no_browser,
                         args.port, (args.top, args.bottom), args.find_board, args.need_board,
-                        {"best_of": args.best_of, "first_server": args.first_server} if args.guess_points else None)
+                        {"best_of": args.best_of, "first_server": args.first_server} if args.guess_points else None, args.encoder,
+                        (args.top_color, args.bottom_color), args.auto_colors)
         REP.event("review", action=action)
         REP.close()
     elif args.cmd == "points":
@@ -2368,6 +2439,8 @@ def cut_or_run(args, default_csv) -> None:
     expected = parse_set_scores(args.expect) if args.expect else []
     if args.logo and not args.logo.is_file():    # say so before hours of work
         sys.exit(f"Logo nicht gefunden: {args.logo}")
+    if (args.saturation or args.contrast) and not args.scoreboard:
+        sys.exit("--saturation und --contrast gehen nur zusammen mit --scoreboard")
     if args.logo and args.scoreboard and args.logo_pos == args.scoreboard_pos:
         sys.exit("Logo und Scoreboard liegen in derselben Ecke (--logo-pos, --scoreboard-pos)")
     match = None
@@ -2419,7 +2492,7 @@ def cut_or_run(args, default_csv) -> None:
         plans += vplans
     if expected:
         check_expected([len(sp.rallies) for sp in plans], expected)
-    sets = None
+    sets = g = None
     if match and not match.sets:                 # no points given: from the scoreboard in the hall
         sets, problems = points_from_boards(plans, expected)
         for n, (plan, seq) in enumerate(zip(plans, sets), 1):
@@ -2447,11 +2520,20 @@ def cut_or_run(args, default_csv) -> None:
             print(f"Scoreboard: {pr}", file=sys.stderr)
     if getattr(args, "dry_run", False):
         return
-    overlay = None
+    overlay, colors = None, None
+    if match and args.auto_colors:
+        zones = {} if p.detector else load_zones(args.zones)
+        try:
+            g = g or guess_points(plans, p, zones, reviewed, expected, match.best_of, match.first_server,
+                                  one_set_per_video, (match.top, match.bottom), quiet=True)     # another score counts
+            colors = jerseys(g, p, zones)
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - the colours from the match file do as well
+            print(f"Trikotfarben nicht erkannt: {e}", file=sys.stderr)
     if args.scoreboard or args.logo:
         overlay = burn_in(plans, args.output, args.encoder, args.hwaccel, args.scoreboard, args.scoreboard_width,
                           args.scoreboard_pos, args.font, args.font_bold, title, sets,
-                          (args.logo, args.logo_height, args.logo_pos) if args.logo else None)
+                          (args.logo, args.logo_height, args.logo_pos) if args.logo else None,
+                          grade_filter(args.saturation, args.contrast) if args.saturation or args.contrast else "", colors)
     cut(plans, args.output, args.keep_clips, overlay, title,
         Sound(args.audio, args.denoise, args.volume))
     size = args.output.stat().st_size if args.output.exists() else None

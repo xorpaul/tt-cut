@@ -66,6 +66,7 @@ DEFAULTS = {
     "bottom": "",
     "top_color": "#41ee15",
     "bottom_color": "#2e22d3",
+    "auto_colors": True,
     "set_scores": "",
     "scoreboard": False,
     "first_server": "",
@@ -80,6 +81,8 @@ DEFAULTS = {
     "logo_height": "0.15",
     "logo_pos": "br",
     "scoreboard_width": "0.35",
+    "saturation": "0",
+    "contrast": "0",
     "device": "auto",
     "hwaccel": "none",
     "encoder": "libx264",
@@ -307,11 +310,31 @@ def main_color(pixels: list[tuple[int, int, int]]) -> str:
     return "#" + "".join(f"{sorted(ch)[len(pixels) // 2]:02x}" for ch in zip(*pixels))
 
 
+def boost_percent(cfg: dict, key: str) -> int:
+    """saturation or contrast from the settings, 0 to 60."""
+    try:
+        return min(60, max(0, round(float(cfg[key]))))
+    except (ValueError, OverflowError):
+        return 0
+
+
+def graded(img, saturation: int, contrast: int):
+    """The RGB picture as grade_filter() in ttcut.py changes the video."""
+    if not saturation and not contrast:
+        return img
+    k, s = 1 + contrast / 100, 1 + saturation / 100
+    grey = [k * (1 - s) * w for w in (0.2126, 0.7152, 0.0722)]      # BT.709, like the video
+    return img.convert("RGB", [x for i in range(3) for x in
+                               (*(g + (k * s if i == j else 0) for j, g in enumerate(grey)), 127.5 * (1 - k))])
+
+
 def board_preview(frame, cfg: dict, percent: int):
     """The frame (PIL image) with scoreboard and logo as they are burnt in, at
     a score that shows everything: title, GAME POINT tab, serve triangle."""
     from scoreboard import Match, Renderer, State, board_place, load_logo
     out = frame.convert("RGB")
+    if cfg["scoreboard"]:
+        out = graded(out, boost_percent(cfg, "saturation"), boost_percent(cfg, "contrast"))
     if cfg["logo"] and Path(cfg["logo_file"]).is_file():
         logo = load_logo(Path(cfg["logo_file"]), out.height, float(cfg["logo_height"]))
         out.paste(logo, board_place(*out.size, *logo.size, cfg["logo_pos"]), logo)
@@ -408,6 +431,11 @@ def build_command(cfg: dict, match_file: Path | None, dry_run: bool = False) -> 
     if cfg["scoreboard"] and match_file:
         args += ["--scoreboard", str(match_file),
                  "--scoreboard-pos", cfg["scoreboard_pos"], "--scoreboard-width", cfg["scoreboard_width"]]
+        if cfg.get("auto_colors"):
+            args.append("--auto-colors")
+        for key in ("saturation", "contrast"):
+            if boost_percent(cfg, key):
+                args += [f"--{key}", str(boost_percent(cfg, key))]
         if cfg.get("guess_points"):
             args.append("--guess-points")
     if cfg["logo"] and not dry_run:
@@ -453,7 +481,7 @@ def review_commands(cfg: dict) -> list[list[str]]:
     """Analyse what is not analysed yet, then correct the rallies in the browser."""
     first = build_command({**cfg, "scoreboard": False, "reanalyze": False, "use_review": False}, None, True)
     cmd = [sys.executable, "-u", str(APP_DIR / "ttcut.py"), "review", *cfg["videos"], "--zones", cfg["zones"],
-           "--hwaccel", cfg["hwaccel"], "--set-gap", cfg["set_gap"], "--events"]
+           "--hwaccel", cfg["hwaccel"], "--encoder", cfg["encoder"], "--set-gap", cfg["set_gap"], "--events"]
     if cfg.get("detector"):
         cmd += ["--detector", cfg["detector"]]
     if not cfg.get("detector") or cfg.get("detector_padding"):
@@ -469,11 +497,15 @@ def review_commands(cfg: dict) -> list[list[str]]:
         cmd += ["--guess-points", "--best-of", str(cfg["best_of"])]
         if cfg.get("first_server") in ("top", "bottom"):
             cmd += ["--first-server", cfg["first_server"]]
+        if cfg.get("auto_colors"):
+            cmd.append("--auto-colors")
     if cfg.get("scoreboard") and not points_lines(cfg["points"]):
         cmd.append("--need-board")                    # the burnt-in score comes from it
     for side in ("top", "bottom"):
         if cfg.get(side, "").strip():
             cmd += [f"--{side}={cfg[side].strip()}"]
+        if re.fullmatch(r"#[0-9a-fA-F]{6}", cfg.get(f"{side}_color", "")):
+            cmd += [f"--{side}-color", cfg[f"{side}_color"]]
     return [[*first, "--no-debug-log"], cmd]
 
 
@@ -887,6 +919,7 @@ def main() -> None:
         def choose():
             c = colorchooser.askcolor(color=v[key].get(), parent=root, title=f"Trikotfarbe {who}")[1]
             if c:
+                v["auto_colors"].set(False)      # chosen by hand: this counts
                 v[key].set(c)
 
         def show(*_):
@@ -898,6 +931,7 @@ def main() -> None:
         show()
     color_button(0, "top_color", "oben")
     color_button(1, "bottom_color", "unten")
+    ttk.Checkbutton(common, text="automatisch\naus dem Video", variable=v["auto_colors"]).grid(row=0, column=4, rowspan=2, sticky="w")
     ttk.Label(common, text="Satzergebnisse (oben:unten):").grid(row=2, column=0, sticky="w")
     ttk.Entry(common, textvariable=v["set_scores"]).grid(row=2, column=1, sticky="ew", padx=4)
     ttk.Label(common, text="z. B. 9:11, 10:12, 11:9 – optional, dient zur Kontrolle der Erkennung; "
@@ -1034,7 +1068,7 @@ def main() -> None:
     ttk.Entry(flogo, textvariable=v["logo_file"]).pack(side="left", fill="x", expand=True, padx=6)
     look = ttk.Frame(fs)
     look.grid(row=4, column=0, columnspan=7, sticky="w", pady=(6, 0))
-    ttk.Button(look, text="Vorschau im Video: Größe, Trikotfarben, Logo…",
+    ttk.Button(look, text="Vorschau im Video: Größe, Trikotfarben, Logo, Farbe und Kontrast…",
                command=lambda: preview_board()).pack(side="left")
     size_lbl = ttk.Label(look)
     size_lbl.pack(side="left", padx=8)
@@ -1046,8 +1080,11 @@ def main() -> None:
             return 35
 
     def show_size(*_):
-        size_lbl.configure(text=f"Größe: {board_percent()} % der Videobreite")
-    v["scoreboard_width"].trace_add("write", show_size)
+        c = {k: v[k].get() for k in ("saturation", "contrast")}
+        size_lbl.configure(text=f"Größe: {board_percent()} % der Videobreite, Farbe +{boost_percent(c, 'saturation')} %, "
+                                f"Kontrast +{boost_percent(c, 'contrast')} %")
+    for name in ("scoreboard_width", "saturation", "contrast"):
+        v[name].trace_add("write", show_size)
     show_size()
 
     # hardware + advanced
@@ -1424,6 +1461,9 @@ def main() -> None:
                         state.pop("tempdir", None)
                     if data.get("event") == "review":
                         state["review"] = data["action"]
+                    if data.get("event") == "jerseys" and v["auto_colors"].get():
+                        v["top_color"].set(data["top"])
+                        v["bottom_color"].set(data["bottom"])
                     if data.get("event") == "error":
                         log("FEHLER: " + data.get("message", ""))
                     elif data.get("event") == "end" and data.get("log_human"):
@@ -1929,6 +1969,27 @@ def main() -> None:
             logo_place.selection_clear()
         logo_place.bind("<<ComboboxSelected>>", move_logo)
 
+        boosts = []
+        for row, (key, name) in enumerate((("saturation", "Farbe:"), ("contrast", "Kontrast:")), 3):
+            def change(value, key=key):
+                p = round(float(value))
+                if p != boost_percent(current(), key):
+                    v[key].set(str(p))
+            ttk.Label(bar, text=name).grid(row=row, column=0, sticky="w", pady=(6, 0))
+            slider = ttk.Scale(bar, from_=0, to=60, length=300, value=boost_percent(current(), key), command=change)
+            slider.grid(row=row, column=1, padx=4, pady=(6, 0))
+            text = ttk.Label(bar)
+            text.grid(row=row, column=2, columnspan=3, sticky="w", pady=(6, 0))
+            boosts.append((key, slider, text))
+
+        def show_boosts(*_):                        # only with the scoreboard: else the video is not encoded again
+            on = v["scoreboard"].get()
+            for key, slider, text in boosts:
+                slider.state(["!disabled" if on else "disabled"])
+                p = boost_percent(current(), key)
+                text.configure(text=(f"+{p} %" if p else "wie aufgenommen") if on else "nur mit „Scoreboard einbrennen“")
+        show_boosts()
+
         pick = ttk.Frame(win, padding=(8, 0, 8, 8))
         pick.pack(fill="x")
         ttk.Label(pick, text="Trikotfarbe: ins Trikot klicken für").pack(side="left")
@@ -2004,13 +2065,16 @@ def main() -> None:
             if f is None or not (0 <= e.x < f.width and 0 <= e.y < f.height):
                 return
             box = (max(0, e.x - 4), max(0, e.y - 4), min(f.width, e.x + 5), min(f.height, e.y + 5))
+            v["auto_colors"].set(False)          # chosen by hand: this counts
             v[pipette.get()].set(main_color([f.getpixel((x, y)) for x in range(box[0], box[2])
                                              for y in range(box[1], box[3])]))
         pic.bind("<Button-1>", pick_color)
 
         watched = [(v[k], v[k].trace_add("write", redraw)) for k in
                    ("scoreboard_width", "scoreboard_pos", "top_color", "bottom_color", "top", "bottom",
-                    "event", "game", "first_server", "scoreboard", "logo", "logo_file", "logo_height", "logo_pos")]
+                    "event", "game", "first_server", "scoreboard", "logo", "logo_file", "logo_height", "logo_pos",
+                    "saturation", "contrast")]
+        watched += [(v[k], v[k].trace_add("write", show_boosts)) for k in ("scoreboard", "saturation", "contrast")]
 
         def closed(e):
             if e.widget is win:

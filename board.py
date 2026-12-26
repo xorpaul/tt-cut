@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -44,6 +45,32 @@ def templates():
     return norm(a.reshape(a.shape[0], a.shape[1], TW * TH))
 
 
+halt = threading.Event()         # set: what is being searched or read is not wanted any more
+
+
+class Stopped(Exception):
+    pass
+
+
+def go_on() -> None:
+    if halt.is_set():
+        raise Stopped
+
+
+def ffmpeg(cmd: list[str]) -> subprocess.CompletedProcess:
+    """Like subprocess.run, but ends at once when `halt` is set."""
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **NO_WINDOW)
+    while True:
+        try:
+            out, err = p.communicate(timeout=0.2)
+            return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+        except subprocess.TimeoutExpired:
+            if halt.is_set():
+                p.kill()
+                p.communicate()
+                raise Stopped from None
+
+
 def read_frames(video: Path, quad, size: tuple[int, int]):
     """Board pictures [n][h][w][3] and the marked corners in them. Only key
     frames are decoded (the review copies have one every 0.5 s)."""
@@ -56,7 +83,7 @@ def read_frames(video: Path, quad, size: tuple[int, int]):
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-discard:v", "nokey", "-i", str(video), "-an", "-vf",
            f"fps={FPS},crop={w}:{h}:{lo[0]}:{lo[1]}:exact=1,scale={ow}:{oh}:flags=area", "-pix_fmt", "rgb24",
            "-f", "rawvideo", "-"]
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **NO_WINDOW)
+    r = ffmpeg(cmd)
     a = np.frombuffer(r.stdout, np.uint8)
     n = len(a) // (ow * oh * 3)
     if r.returncode or n < 2:
@@ -235,14 +262,16 @@ def find_places(video: Path, size: tuple[int, int], duration: float, frames: int
 
     import cv2
     w, h = size
-    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-discard:v", "nokey", "-i", str(video), "-an", "-vf",
-                        f"fps={frames / max(duration, 1):.6f},scale={w}:{h}", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, **NO_WINDOW)
+    r = ffmpeg(["ffmpeg", "-nostdin", "-v", "error", "-discard:v", "nokey", "-i", str(video), "-an", "-vf",
+                f"fps={frames / max(duration, 1):.6f},scale={w}:{h}", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
     a = np.frombuffer(r.stdout, np.uint8)
     n = len(a) // (w * h * 3)
     if r.returncode or n < 4:
         raise RuntimeError(r.stderr.decode(errors="replace").strip()[-300:] or "keine Bilder gelesen")
-    colour = [f.max(2) - f.min(2) for f in a[:n * w * h * 3].reshape(n, h, w, 3)]
+    colour = []
+    for f in a[:n * w * h * 3].reshape(n, h, w, 3):
+        go_on()
+        colour.append(f.max(2) - f.min(2))
     drawn = templates()[:10, 0].reshape(10, TH, TW)
     drawn = (drawn - drawn.min((1, 2), keepdims=True)).astype(np.float32)
     dw, dh, full = 8, 12, 1 + 2 * MARGIN                 # size of a digit in the shrunken pictures
@@ -250,7 +279,10 @@ def find_places(video: Path, size: tuple[int, int], duration: float, frames: int
     def search(job):
         height, shear = job
         f = dh / height
-        pics = [cv2.resize(c, None, fx=f, fy=f, interpolation=cv2.INTER_AREA).astype(np.float32) for c in colour]
+        pics = []
+        for c in colour:
+            go_on()
+            pics.append(cv2.resize(c, None, fx=f, fy=f, interpolation=cv2.INTER_AREA).astype(np.float32))
         slope = -0.1 * np.sign(shear)                    # the row rises towards the far side
         off = np.array([max(0, -shear) * dh, max(0, -slope) * dw])
         m = np.float32([[dw * full / TW, shear * dh * full / TH, off[0]], [slope * dw * full / TW, dh * full / TH, off[1]]])
@@ -261,6 +293,7 @@ def find_places(video: Path, size: tuple[int, int], duration: float, frames: int
         for d in drawn:                                  # second best fit of every digit over time
             t, first, second = cv2.warpAffine(d, m, box), None, None
             for p in pics:
+                go_on()
                 x = cv2.matchTemplate(p, t, cv2.TM_CCOEFF_NORMED)
                 if first is None:
                     first, second = x, np.full_like(x, -1)
@@ -315,6 +348,7 @@ def fit_size(video: Path, quad, size: tuple[int, int]) -> list:
     mid, across, down = q.mean(0), (q[1] - q[0] + q[2] - q[3]) / 4, (q[3] - q[0] + q[2] - q[1]) / 4
     tries = []
     for wx in (0.85, 1.0, 1.15, 1.3, 1.45):
+        go_on()
         for wy in (0.85, 1.0, 1.15, 1.3, 1.45):
             if not 0.8 < wx / wy < 1.25:
                 continue

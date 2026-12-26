@@ -20,7 +20,7 @@ import json
 import math
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 VERSION = 1
@@ -31,6 +31,7 @@ LET, MISSED = 0.03, 0.01         # how often a rally is no point (let, false ala
 COUNT_DOUBT = 3.0                # log likelihood: another number of points fits nearly as well
 REPORT_DOUBT = 7.0               # log likelihood: how much worse a reported result may fit before it is doubted
 GOES_ON = 3.0                    # s: a longer pause within a rally is none, what follows is a false alarm
+BY_HAND, STAND = 200.0, 400.0     # log likelihood: a winner / a score given by hand is only ignored if it is impossible
 ENDS_GAP = 0.15                  # jerseys: how much more alike the same ends must look than changed ends
 
 
@@ -42,6 +43,8 @@ class Rally:
     winner: float = 0.0          # log odds: the near side wins
     ends: float = 0.0            # log odds: the ends are not those of the start of the match
     fixed: str | None = None     # set by hand: "near", "far" or "none" (no point)
+    score: tuple[int, int] | None = None   # set by hand: x:y after this rally
+    begins: tuple[int, int] | None = None  # set by hand: x:y before this rally, the first one of the set in the video
     real: float | None = None    # log odds: a rally begins here at all (None: certain, else it may go on from the one before)
 
 
@@ -54,6 +57,7 @@ class SetScore:
     nopoint: list = field(default_factory=list)   # rallies without a point
     other: tuple[int, float] = (0, math.inf)      # next best number of points, and how much worse it fits
     reported: bool = False       # follows the known result
+    start: tuple[int, int] = (0, 0)               # score when the recording begins
     free: tuple[int, float] = (0, 0.0)            # number of points without the known result, and how much better it fits
 
     @property
@@ -84,20 +88,36 @@ def goes_on(r: Rally, let: float = LET) -> bool:
     return r.real is not None and r.fixed is None and ll(-r.real) > ll(r.real) + math.log(let)
 
 
+_solved: dict = {}               # results of solve_set: a correction changes one set, the others are not worked out again
+
+
 def solve_set(rallies: list[Rally], first_far: bool, decider: bool = False, swapped: bool = False,
+              results=None, let: float = LET, missed: float = MISSED) -> dict[str, SetScore]:
+    """best_course, remembered."""
+    key = (tuple((r.serve, r.winner, r.ends, r.fixed, r.score, r.begins, r.real) for r in rallies), first_far, decider, swapped,
+           tuple(map(tuple, results or ())), let, missed)
+    if key not in _solved:
+        if len(_solved) > 1000:
+            _solved.clear()
+        _solved[key] = best_course(rallies, first_far, decider, swapped, results, let, missed)
+    return {w: replace(s, points=[list(p) for p in s.points], nopoint=list(s.nopoint)) for w, s in _solved[key].items()}
+
+
+def best_course(rallies: list[Rally], first_far: bool, decider: bool = False, swapped: bool = False,
               results=None, let: float = LET, missed: float = MISSED) -> dict[str, SetScore]:
     """The best course of one set for each winner, {"x": ..., "y": ...}.
     swapped: x is player B. results: allowed scores (x, y), default all."""
     n = len(rallies)
-    size = (max(max(r) for r in results) if results else max(11, (n + 6) // 2 + 2)) + 1
+    size = (max(max(r) for r in results) if results else max(11, (n + 6) // 2 + 2, *(max(s) + 3 for r in rallies for s in (r.score, r.begins) if s))) + 1
     c_let, c_miss, half = math.log(let), math.log(missed), math.log(0.5)
 
     def steps(i: int, x: int, y: int):
         """(next i, x, y, log probability) from x:y after i rallies."""
         if over(x, y):                           # the set is over: what still comes is no point
-            if i < n and rallies[i].fixed in (None, "none"):
+            if i < n:
                 real = rallies[i].real
-                yield i + 1, x, y, 2 * half + (c_let if real is None else max(ll(-real), ll(real) + c_let))
+                yield i + 1, x, y, 2 * half + (c_let if real is None else max(ll(-real), ll(real) + c_let)) - (
+                    BY_HAND if rallies[i].fixed in ("near", "far") else 0.0)
             return
         for a, b in ((x + 1, y), (x, y + 1)):
             if a < size and b < size:
@@ -110,24 +130,27 @@ def solve_set(rallies: list[Rally], first_far: bool, decider: bool = False, swap
         side = ll(r.ends if swapped ^ turned else -r.ends)
         s = ll(r.serve if far else -r.serve) + side + (0.0 if r.real is None or r.fixed else ll(r.real))
         for a, b, who in ((x + 1, y, "far" if turned else "near"), (x, y + 1, "near" if turned else "far")):
-            if a < size and b < size and r.fixed in (None, who):
-                yield i + 1, a, b, s + (0.0 if r.fixed else ll(r.winner if who == "near" else -r.winner))
-        if r.fixed in (None, "none"):
-            p = s + (0.0 if r.fixed else c_let + half)
-            if goes_on(r, let):                  # nobody serves here, so the serve says nothing
-                p = max(p, side + ll(-r.real) + 2 * half)
-            yield i + 1, x, y, p
+            if a < size and b < size:
+                yield i + 1, a, b, s + (ll(r.winner if who == "near" else -r.winner) if not r.fixed else 0.0 if r.fixed == who else -BY_HAND)
+        p = s + (c_let + half if not r.fixed else 0.0 if r.fixed == "none" else -BY_HAND)
+        if goes_on(r, let):                      # nobody serves here, so the serve says nothing
+            p = max(p, side + ll(-r.real) + 2 * half)
+        yield i + 1, x, y, p
 
     # nodes in topological order: rallies seen, then points played
     order = [(i, t - y, y) for i in range(n + 1) for t in range(2 * size - 1)
              for y in range(max(0, t - size + 1), min(size, t + 1))]
-    best, total, back = {(0, 0, 0): 0.0}, {(0, 0, 0): 0.0}, {}
+    begin = rallies[0].begins if rallies else None
+    first = {(0, *(begin or (0, 0))): 0.0}
+    best, total, back = dict(first), dict(first), {}
     edges = []
     for node in order:
         if node not in best:
             continue
         for i, x, y, p in steps(*node):
             to = (i, x, y)
+            if i > node[0] and rallies[node[0]].score not in (None, (x, y)):
+                p -= STAND
             if best[node] + p > best.get(to, INF):
                 best[to], back[to] = best[node] + p, node
             a, b = total[node] + p, total.get(to, INF)
@@ -162,7 +185,7 @@ def solve_set(rallies: list[Rally], first_far: bool, decider: bool = False, swap
         if rest:
             s.other = (min(rest)[1], min(rest)[0])
         node = last
-        while node != (0, 0, 0):
+        while node in back:
             prev = back[node]
             if node[0] == prev[0]:
                 s.points.append([node[1], node[2], None, 0.0])
@@ -174,6 +197,7 @@ def solve_set(rallies: list[Rally], first_far: bool, decider: bool = False, swap
                 al = sum(share.get((prev[0], k), 0.0) for k in ("near", "far", "-"))
                 s.points.append([node[1], node[2], prev[0], round(share.get((prev[0], side), 0.0) / al, 3) if al else 0.0])
             node = prev
+        s.start = node[1:]
         s.points.reverse()
         s.nopoint.reverse()
         out[win] = s
@@ -222,7 +246,8 @@ def solve_match(sets: list[list[Rally]], best_of: int = 5, results=None, a_is_to
 
 FEATURES = ["top", "height", "cx", "torso", "lean", "knee", "elbow", "wrist", "move", "armmove", "hands", "turn", "pres"]
 SERVE_AT = range(-2, 7)                          # keyframes around the start of a rally
-WINNER_AT = ((-5, -1), (-1, 2), (2, 5), (5, 8))  # keyframes around its end, averaged
+WINNER_AT = ((-6, -3), (-3, 0), (0, 3), (3, 6), (6, 9), (9, 13))   # keyframes around its end, averaged
+WINNER_BY = ["cx", "height", "move", "pres", "hands", "turn", "top"]   # what tells who won: more only fits by chance
 
 
 def pose_table(frames: list[dict], zones: dict):
@@ -261,13 +286,28 @@ def serve_input(times, table, start: float):
 def winner_input(times, table, end: float):
     import numpy as np
     i = int(np.searchsorted(times, end))
-    at = lambda o: table[min(len(times) - 1, max(0, i + o))]
+    by = [side * len(FEATURES) + FEATURES.index(f) for side in (0, 1) for f in WINNER_BY]
+    at = lambda o: table[min(len(times) - 1, max(0, i + o)), by]
     return np.append(np.concatenate([np.mean([at(o) for o in range(a, b)], 0) for a, b in WINNER_AT]), 1.0)
 
 
 # --------------------------------------------------------------------------
 # evidence from the pictures: which players stand on which side
 # --------------------------------------------------------------------------
+
+_kept: dict = {}
+
+
+def keep(what: str, files: list[Path], extra, make):
+    """make(), remembered until one of the files changes: the score is worked
+    out again after every correction."""
+    key = (what, *map(str, files))
+    state = ([f.stat().st_mtime_ns if f.exists() else None for f in files], json.dumps(extra, sort_keys=True))
+    if key not in _kept or _kept[key][0] != state:
+        value = make()
+        _kept[key] = (([f.stat().st_mtime_ns if f.exists() else None for f in files], state[1]), value)
+    return _kept[key][1]
+
 
 def winners_path(video: Path) -> Path:
     return video.with_suffix(".ttcut.winners.json")
@@ -282,9 +322,44 @@ def read_winners(video: Path) -> dict[float, str]:
         return {}
 
 
-def write_winners(video: Path, winners: dict[float, str]) -> None:
+def read_scores(video: Path, typed: bool | None = None) -> dict[float, tuple[int, int]]:
+    """Scores entered by hand on the review page: {time: points of the player
+    who starts this set on the near side, points of the other one}. typed:
+    only what was typed in (True) or only what was seen to be right before a
+    correction (False)."""
+    try:
+        d = json.loads(winners_path(video).read_text(encoding="utf-8"))
+        kinds = [k for k, by_hand in (("seen", False), ("scores", True)) if typed in (None, by_hand)]
+        return {float(t): (int(x), int(y)) for k in kinds for t, x, y in d.get(k, [])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def read_begins(video: Path) -> dict[float, tuple[int, int]]:
+    """Scores at which the recording of a set begins, entered by hand: {start of its first rally: (x, y)}."""
+    try:
+        return {float(t): (int(x), int(y)) for t, x, y in json.loads(winners_path(video).read_text(encoding="utf-8")).get("begins", [])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def by_hand(videos) -> dict:
+    """Everything entered by hand, as guess() wants it."""
+    return {name: {(v, t): x for v in videos for t, x in read(v).items()}
+            for name, read in (("fixed", read_winners), ("scores", read_scores), ("begins", read_begins))}
+
+
+def write_by_hand(video: Path, winners: dict[float, str], scores: dict[float, tuple[int, int]],
+                  seen: dict[float, tuple[int, int]], begins: dict[float, tuple[int, int]] | None = None) -> None:
     from ttcut import write_atomic
-    write_atomic(winners_path(video), json.dumps({"version": VERSION, "winners": sorted(winners.items())}))
+    begins = read_begins(video) if begins is None else begins
+    write_atomic(winners_path(video), json.dumps({"version": VERSION, "winners": sorted(winners.items()), **{
+        k: [[t, *s] for t, s in sorted(d.items())] for k, d in (("scores", scores), ("seen", seen), ("begins", begins))}}))
+
+
+def possible(x: int, y: int) -> bool:
+    """Can a set stand at x:y?"""
+    return 0 <= min(x, y) and (max(x, y) <= 11 or abs(x - y) <= 2) and max(x, y) <= 40
 
 
 LOOK_EVERY = 3.0                 # s between the pictures looked at
@@ -295,41 +370,28 @@ def looks_path(video: Path) -> Path:
     return video.with_suffix(".ttcut.looks.json")
 
 
-def read_looks(video: Path, frames: list[dict], zones: dict, workers: int = 6) -> list[dict]:
-    """The colours of all jerseys on each side, every few seconds:
-    [{"t": s, "near": {bin: share}, "far": {...}}]. Only jumps to these
-    pictures instead of decoding the whole video, and is stored."""
-    import cv2
-    import numpy as np
-    from ttcut import L_ANKLE, L_HIP, L_SH, R_ANKLE, R_HIP, R_SH, point_in_polygon, unpack_pose, write_atomic
-    path, key = looks_path(video), {"version": VERSION, "sides": zones["sides"]}
-    try:
-        d = json.loads(path.read_text(encoding="utf-8"))
-        if d["key"] == key:
-            return d["looks"]
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    torso = (L_SH, R_SH, L_HIP, R_HIP)
-    picks, last = [], -LOOK_EVERY
-    for fr in frames:
-        if fr["t"] - last < LOOK_EVERY - 0.01:
+def torsos(frame: dict, zones: dict) -> list[tuple]:
+    """(side, y0, y1, x0, x1) of the jersey of everybody in the zones, in a picture of W x H."""
+    from ttcut import L_ANKLE, L_HIP, L_SH, R_ANKLE, R_HIP, R_SH, point_in_polygon, unpack_pose
+    torso, boxes = (L_SH, R_SH, L_HIP, R_HIP), []
+    for v in frame["p"]:
+        conf, box, kp, kc = unpack_pose(v)
+        if conf < 0.4 or min(kc[i] for i in torso) < 0.4:
             continue
-        boxes = []
-        for v in fr["p"]:
-            conf, box, kp, kc = unpack_pose(v)
-            if conf < 0.4 or min(kc[i] for i in torso) < 0.4:
-                continue
-            feet = [kp[i] for i in (L_ANKLE, R_ANKLE) if kc[i] >= 0.4]
-            x, y = ((sum(f[0] for f in feet) / len(feet), max(f[1] for f in feet)) if feet
-                    else ((box[0] + box[2]) / 2, box[3]))
-            for side, poly in zones["sides"].items():
-                if point_in_polygon(x, y, poly):
-                    y0, y1 = (kp[L_SH][1] + kp[R_SH][1]) / 2 * H, (kp[L_HIP][1] + kp[R_HIP][1]) / 2 * H
-                    cx, hw = sum(kp[i][0] for i in torso) / 4 * W, max(4.0, abs(y1 - y0) * 0.22)
-                    boxes.append((side, int(y0 + 0.1 * (y1 - y0)), int(y1 - 0.1 * (y1 - y0)), max(0, int(cx - hw)), int(cx + hw)))
-        if {b[0] for b in boxes} == set(zones["sides"]):         # somebody on both sides
-            picks.append((fr["t"], boxes))
-            last = fr["t"]
+        feet = [kp[i] for i in (L_ANKLE, R_ANKLE) if kc[i] >= 0.4]
+        x, y = ((sum(f[0] for f in feet) / len(feet), max(f[1] for f in feet)) if feet
+                else ((box[0] + box[2]) / 2, box[3]))
+        for side, poly in zones["sides"].items():
+            if point_in_polygon(x, y, poly):
+                y0, y1 = (kp[L_SH][1] + kp[R_SH][1]) / 2 * H, (kp[L_HIP][1] + kp[R_HIP][1]) / 2 * H
+                cx, hw = sum(kp[i][0] for i in torso) / 4 * W, max(4.0, abs(y1 - y0) * 0.22)
+                boxes.append((side, int(y0 + 0.1 * (y1 - y0)), int(y1 - 0.1 * (y1 - y0)), max(0, int(cx - hw)), int(cx + hw)))
+    return boxes
+
+
+def crops(video: Path, picks: list[tuple], workers: int = 6) -> list:
+    """For each (t, torsos): the picture small, and [(side, pixels BGR)]. None: not readable."""
+    import numpy as np
 
     def grab(pick):
         raw = subprocess.run(["ffmpeg", "-v", "error", "-threads", "2", "-ss", f"{max(0.0, pick[0] - 0.01):.3f}", "-i", str(video),
@@ -341,7 +403,93 @@ def read_looks(video: Path, frames: list[dict], zones: dict, workers: int = 6) -
         return img[::8, ::8].copy(), [(b[0], img[b[1]:b[2], b[3]:b[4]].copy()) for b in pick[1]]
 
     with ThreadPoolExecutor(workers) as pool:
-        got = list(pool.map(grab, picks))
+        return list(pool.map(grab, picks))
+
+
+def main_color(pixels) -> str | None:
+    """The commonest colour of the pixels (n x 3, BGR) as #rrggbb. Coloured
+    cloth counts more than grey: shadows, print and black parts are grey."""
+    import cv2
+    import numpy as np
+    if len(pixels) < 200:
+        return None
+    lab = cv2.cvtColor(pixels.reshape(-1, 1, 3), cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(float)
+    weight = 1 + np.hypot(lab[:, 1] - 128, lab[:, 2] - 128) / 20
+    h, _ = np.histogramdd(lab, bins=(16, 32, 32), range=((0, 256),) * 3, weights=weight)
+    h = cv2.GaussianBlur(h.transpose(1, 2, 0), (0, 0), 0.8).transpose(2, 0, 1)
+    h = cv2.GaussianBlur(h.reshape(16, -1), (1, 5), 0, sigmaY=1.0).reshape(16, 32, 32)
+    peak = (np.array(np.unravel_index(h.argmax(), h.shape)) + 0.5) * (16, 8, 8)
+    near = (np.abs(lab[:, 1:] - peak[1:]) <= 14).all(1) & (lab[:, 0] > peak[0] - 16) & (lab[:, 0] < peak[0] + 64)  # not the folds
+    b, g, r = np.median(pixels[near], 0).astype(int)
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+JERSEY_RALLIES = 8               # looked at in every set
+
+
+def jersey_colors(guess: dict, p, zones: dict | None) -> dict:
+    """{"top": "#rrggbb", "bottom": ...} from the pictures of the rallies in a
+    guess(); empty if it does not know which player is on top, and for doubles."""
+    import numpy as np
+    from ttcut import load_detector, poses_path
+    det = load_detector(p.detector)
+    zones = det["zones"] if det else zones
+    sets = [s for s in guess["sets"] if s["x_top"] is not None]
+    if len(sets) == guess.get("best_of") and len(sets) > 1:
+        sets = sets[:-1]                         # the decider: the ends change in the middle
+    who: dict = {"top": [], "bottom": []}
+    tried = seen = 0
+    for name in dict.fromkeys(s["video"] for s in sets):
+        v = Path(name)
+        csv = v.with_suffix(".ttcut.csv")
+        frames, picks, tops = None, [], []
+        for s in (s for s in sets if s["video"] == name):
+            rs = [q for q in s["points"] if q["start"] is not None]
+            for q in rs[::max(1, len(rs) // JERSEY_RALLIES)]:
+                tried += 1
+                frames = frames or json.loads(poses_path(csv).read_text(encoding="utf-8"))["frames"]
+                for fr in frames:
+                    boxes = torsos(fr, zones) if q["start"] <= fr["t"] <= q["end"] else []
+                    if sorted(b[0] for b in boxes) == ["far", "near"]:       # nobody else in the zones
+                        picks.append((fr["t"], boxes))
+                        tops.append("near" if s["x_top"] else "far")
+                        seen += 1
+                        break
+        got = keep("crops", [poses_path(csv)], picks, lambda: crops(v, picks))
+        for g, top in zip(got, tops):
+            for side, crop in g[1] if g else ():
+                if crop.size:
+                    c = crop.reshape(-1, 3)      # every rally counts the same
+                    who["top" if side == top else "bottom"].append(c[np.linspace(0, len(c) - 1, 400).astype(int)])
+    if seen < max(3, 0.8 * tried):               # doubles: in most rallies there are two on a side
+        return {}
+    colors = {k: main_color(np.concatenate(c)) if c else None for k, c in who.items()}
+    return colors if all(colors.values()) else {}
+
+
+def read_looks(video: Path, frames: list[dict], zones: dict, workers: int = 6) -> list[dict]:
+    """The colours of all jerseys on each side, every few seconds:
+    [{"t": s, "near": {bin: share}, "far": {...}}]. Only jumps to these
+    pictures instead of decoding the whole video, and is stored."""
+    import cv2
+    import numpy as np
+    from ttcut import write_atomic
+    path, key = looks_path(video), {"version": VERSION, "sides": zones["sides"]}
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        if d["key"] == key:
+            return d["looks"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    picks, last = [], -LOOK_EVERY
+    for fr in frames:
+        if fr["t"] - last < LOOK_EVERY - 0.01:
+            continue
+        boxes = torsos(fr, zones)
+        if {b[0] for b in boxes} == set(zones["sides"]):         # somebody on both sides
+            picks.append((fr["t"], boxes))
+            last = fr["t"]
+    got = crops(video, picks, workers)
     small = [g[0] for g in got if g]
     if not small:
         return []
@@ -456,9 +604,17 @@ def regroup(parts: list[Part], sets: list[list[Rally]], best_of: int) -> list[li
     """Sets from the changes of ends instead of from long pauses. Returns
     [[rally numbers of the match]] when this gives a complete match."""
     flat = [r for s in sets for r in s]
-    if not flat or not all(r.ends for r in flat):
+    known = [i for i, r in enumerate(flat) if r.ends]
+    if not flat or len(known) < 0.9 * len(flat):
         return None
-    group = [list(range(a, b)) for _, a, b in runs([r.ends > 0 for r in flat])]
+    group = [known[a:b] for _, a, b in runs([flat[i].ends > 0 for i in known])]
+    # nobody was seen on both sides: while changing ends this is no rally, else it belongs to the set around it
+    by_hand = [q.reviewed for q, s in zip(parts, sets) for _ in s]
+    for i in (i for i, r in enumerate(flat) if not r.ends):
+        near = min(group, key=lambda g: min(abs(j - i) for j in g))
+        if by_hand[i] or near[0] < i < near[-1] or not known[0] < i < known[-1]:
+            near.append(i)
+            near.sort()
     need = best_of // 2 + 1
     if len(group) == best_of + 1 and 5 <= len(group[-2]) <= 11:       # both halves of the deciding set
         group[-2:] = [group[-2] + group[-1]]
@@ -474,12 +630,12 @@ def score_at_change(s: SetScore, rallies: list[Rally]) -> tuple[int, int] | None
     if k is None:
         return None
     before = [p for p in s.points if p[2] is not None and p[2] < k]
-    return (before[-1][0], before[-1][1]) if before else (0, 0)
+    return (before[-1][0], before[-1][1]) if before else s.start
 
 
 def serve_fit(s: SetScore, rallies: list[Rally], first_far: bool, decider: bool) -> float:
     """Share of the points served from the side the rules ask for."""
-    good, x, y = [], 0, 0
+    good, (x, y) = [], s.start
     for a, b, i, _ in s.points:
         if i is not None:
             good.append((rallies[i].serve > 0) == far_serves(first_far, x + y) ^ (decider and max(x, y) >= 5))
@@ -521,10 +677,13 @@ def join(rallies: list[Rally], s: SetScore) -> list[tuple[float, float, float | 
 
 
 def guess(parts: list[Part], p, zones: dict | None, best_of: int = 5, results=None, first_server: str | None = None,
-          fixed: dict | None = None, one_set_per_video: bool = False, names=("oben", "unten"), log=print) -> dict:
+          fixed: dict | None = None, one_set_per_video: bool = False, names=("oben", "unten"), log=print, scores: dict | None = None,
+          begins: dict | None = None) -> dict:
     """Score of a match from its rallies. results: real set scores (top,
     bottom); first_server: "top"/"bottom"; fixed: {(video, start): "near" /
-    "far" / "none"} points set by hand. Returns the sets with everything a
+    "far" / "none"} points set by hand; scores: {(video, time): (x, y)} the
+    score at this time, set by hand (x: who starts the set near); begins: the
+    same for the score at the first rally of a set. Returns the sets with everything a
     scoreboard needs, and what does not add up."""
     from ttcut import fmt_time, load_detector, poses_path, read_csv
     parts = list(parts)
@@ -533,9 +692,10 @@ def guess(parts: list[Part], p, zones: dict | None, best_of: int = 5, results=No
     model, videos = load_model(), list(dict.fromkeys(q.video for q in parts))
     pose, looks = {}, {}
     for v in videos:
-        frames = json.loads(poses_path(v.with_suffix(".ttcut.csv")).read_text(encoding="utf-8"))["frames"]
-        pose[v] = pose_table(frames, zones)
-        looks[v] = read_looks(v, frames, zones)
+        def load(v=v):
+            frames = json.loads(poses_path(v.with_suffix(".ttcut.csv")).read_text(encoding="utf-8"))["frames"]
+            return pose_table(frames, zones), read_looks(v, frames, zones)
+        pose[v], looks[v] = keep("poses", [poses_path(v.with_suffix(".ttcut.csv")), looks_path(v)], zones, load)
 
     def evidence(v: Path, spans, by_hand: bool = True) -> list[Rally]:
         rs = rallies_with_evidence([s[:2] for s in spans], pose[v], model)
@@ -547,7 +707,19 @@ def guess(parts: list[Part], p, zones: dict | None, best_of: int = 5, results=No
                 r.fixed = side
         return rs
 
+    def stands(sets: list[list[Rally]]) -> None:
+        """A score entered by hand belongs to the last rally that began before it."""
+        for (fv, t), xy in sorted((scores or {}).items(), key=lambda o: o[0][1]):
+            before = [r for q, s in zip(parts, sets) if q.video == fv for r in s if r.start < t - 0.05]
+            if before:
+                max(before, key=lambda r: r.start).score = tuple(xy)
+        for (fv, t), xy in (begins or {}).items():
+            near = [s[0] for q, s in zip(parts, sets) if q.video == fv and s and abs(s[0].start - t) < 5]
+            if near:
+                min(near, key=lambda r: abs(r.start - t)).begins = tuple(xy)
+
     sets = [evidence(q.video, q.spans) for q in parts]
+    stands(sets)
 
     def see_ends() -> float | None:
         for s in sets:
@@ -599,8 +771,9 @@ def guess(parts: list[Part], p, zones: dict | None, best_of: int = 5, results=No
         lo = max([q.spans[0][0] - 8, *(o[-1][1] for o in near if o[0][0] < q.spans[0][0])])
         hi = min([q.spans[-1][1] + 8, *(o[0][0] - 0.1 for o in near if o[0][0] > q.spans[0][0])])
         if v not in odds:
-            rows[v] = read_csv(v.with_suffix(".ttcut.csv"), det)
-            odds[v] = [float(serve_input(*pose[v], t) @ model["start"]) for t in pose[v][0]]
+            csv = v.with_suffix(".ttcut.csv")
+            rows[v] = keep("rows", [csv, poses_path(csv)], p.detector and str(p.detector), lambda: read_csv(csv, det))
+            odds[v] = keep("odds", [poses_path(csv), MODEL], zones, lambda: [float(serve_input(*pose[v], t) @ model["start"]) for t in pose[v][0]])
         found = [(s, e, max(-6.0, min(6.0, sum(a * b for a, b in zip(z, model["piece"]))))) for s, e, z in
                  pieces(rows[v], odds[v], q.spans, lo, hi)]
         if q.reviewed:                           # only what is inside the rallies corrected by hand
@@ -631,9 +804,24 @@ def guess(parts: list[Part], p, zones: dict | None, best_of: int = 5, results=No
             sets[k] = evidence(q.video, parts[k].spans)
             if len(sets[k]) != before[k]:
                 note(k, f"Genauer eingeteilt: {len(sets[k])} statt {before[k]} Ballwechsel nach Aufschlägen und Pausen", bad=False)
+    if any(not q.reviewed for q in parts):
+        stands(sets)
     gap = see_ends()
     alone = solve(False)                         # still without the ends, to compare with them
     m = solve(True)
+
+    def likely_start(v: Path, s: SetScore, rs: list[Rally], j: int) -> tuple[float, bool]:
+        """When the rally missing at point j was probably served: in the
+        pause before the next rally or in the one after it."""
+        seen = [o[2] for o in s.points]
+        a = max((i for i in seen[:j] if i is not None), default=-1)
+        b = min((i for i in seen[j:] if i is not None), default=len(rs))
+        gaps = [(a, b)] if a >= 0 and b < len(rs) else []
+        if b + 1 < len(rs):                      # the rally after the pause may be this point, and the one after it is missing
+            gaps.append((b, b + 1))
+        found = [(o, float(t)) for g, h in gaps for t, o in zip(pose[v][0], odds[v]) if rs[g].end < t < rs[h].start - 2]
+        o, t = max(found, default=(INF, 0.0))
+        return t, o > 0
 
     # 2. what still does not add up
     out = {"version": VERSION, "best_of": best_of, "first_far": m["first_far"], "a_is_top": m.get("a_is_top"), "ends_clear": gap, "sets": []}
@@ -681,24 +869,42 @@ def guess(parts: list[Part], p, zones: dict | None, best_of: int = 5, results=No
         for i in s.nopoint:
             pair = "" if rs[i].fixed else " (oder der Ballwechsel daneben)"
             note(k, "Ballwechsel ohne Punkt: Netzangabe oder Fehlalarm?" + pair, rs[i].start, bad=not rs[i].fixed)
+        for i, r in enumerate(rs):               # what was entered by hand and cannot be
+            if not r.score:
+                continue
+            j = max((j + 1 for j, o in enumerate(s.points) if o[2] is not None and o[2] <= i), default=0)
+            stood = [tuple(s.points[j - 1][:2]) if j else s.start]
+            while i in s.nopoint and j < len(s.points) and s.points[j][2] is None:
+                stood.append(tuple(s.points[j][:2]))
+                j += 1
+            if r.score not in stood:
+                note(k, "Der eingetragene Stand passt nicht zu den anderen Angaben und wurde nicht verwendet", r.start)
         prev = rs[0].start
-        for x, y, i, _ in s.points:
+        for j, (x, y, i, _) in enumerate(s.points):
             if i is None:
-                note(k, f"Hier fehlt ein Ballwechsel, oder zwei sind zusammen in einem Block ({x}:{y})", prev)
+                at, sure = likely_start(parts[k].video, s, rs, j)
+                note(k, f"Hier fehlt {'wahrscheinlich' if sure else 'irgendwo'} ein Ballwechsel"
+                        f"{'' if sure else ', oder zwei sind zusammen in einem Block'} ({x}:{y})", at if sure else prev)
             else:
                 prev = rs[i].end
         top = m.get("a_is_top")
         x_top = None if top is None else top ^ swapped
         pts, x0, y0 = [], 0, 0
+        while (x0, y0) != tuple(s.start):        # played before the recording began, in any order
+            is_x = x0 < s.start[0] and (x0 <= y0 or y0 == s.start[1])
+            x0, y0 = x0 + is_x, y0 + (not is_x)
+            pts.append({"start": None, "end": None, "side": "near" if is_x else "far", "sure": 1.0, "fixed": False, "given": False,
+                        "early": True, "score": [x0, y0] if x_top in (None, True) else [y0, x0],
+                        "won": None if x_top is None else "T" if is_x == x_top else "B"})
         for x, y, i, sure in s.points:
             turned = dec and max(x0, y0) >= 5
             side = "near" if (x > x0) ^ turned else "far"
             r = rs[i] if i is not None else None
             pts.append({"start": r.start if r else None, "end": r.end if r else None, "side": side, "sure": sure,
-                        "fixed": bool(r and r.fixed), "score": [x, y] if x_top in (None, True) else [y, x],
+                        "fixed": bool(r and r.fixed == side), "given": bool(r and r.score and r.score == (x, y)), "score": [x, y] if x_top in (None, True) else [y, x],
                         "won": None if x_top is None else "T" if (x > x0) == x_top else "B"})
             x0, y0 = x, y
-        out["sets"].append({"video": str(parts[k].video), "score": pts[-1]["score"], "serve_fit": round(fit, 2), "free": [s.free[0], round(s.free[1], 1)], "other": [s.other[0], round(min(99.0, s.other[1]), 1)], "points": pts,
+        out["sets"].append({"video": str(parts[k].video), "score": pts[-1]["score"], "serve_fit": round(fit, 2), "free": [s.free[0], round(s.free[1], 1)], "other": [s.other[0], round(min(99.0, s.other[1]), 1)], "points": pts, "x_top": x_top, "begins_at": parts[k].spans[0][0], "start": list(s.start if x_top in (None, True) else s.start[::-1]),
                             "nopoint": [[rs[i].start, rs[i].end] for i in s.nopoint], "set_no": k + 1,
                             "seq": "".join(q["won"] or "" for q in pts)})
     out["notes"], out["ok"] = notes, not any(q["bad"] for q in notes)
