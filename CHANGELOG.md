@@ -70,6 +70,8 @@ All notable changes to this project are documented in this file. The format is b
 - `ball.py`: follows the ball to see who won a rally, when the score is guessed: the player on whose half of the table it bounced last loses the rally. The table is found by its lines and the net, for a camera behind one of the corners of the table, and checked with the ball (it has to bounce on one half after the other). It runs in the background of "Schnitt prüfen…" and before cutting, with percent and remaining time, can be cancelled (what is done counts), and its result is kept in `<video>.ttcut.ball.json`; only rallies that were added or moved are looked at again. Decoded on the graphics card with `--hwaccel cuda`; what the card cannot read is read by the processor, and what cannot be read at all is tried again next time. Needs a video with about 60 frames per second, otherwise the winners are guessed from the poses as before. `--no-ball` or the checkbox in the GUI turns it off; `python ball.py VIDEO` draws the table and the bounces it found.
 - Sound: `--dehum` or "Brummen entfernen" in the GUI takes away hum below 80 Hz (ventilation, motors) and leaves the high tones as they are.
 - GUI: "YouTube…" with title, description and upload also for Firmenrunde, tournaments and free matches; the title is made of event, round and players.
+- GUI: the details of a match (kind, report, event, names, sides, colours, set scores, first server, points, output file) are kept next to its videos in `<video>.ttcut.game.json` and are there again when the video is added to an empty list.
+- GUI: the progress bars are blue while something is going on and turn green when everything is done, also for the YouTube upload.
 
 ### Changed
 

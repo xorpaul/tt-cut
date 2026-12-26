@@ -15,6 +15,7 @@ ttcut-*/
 *.ttcut.looks.json
 *.ttcut.winners.json
 *.ttcut.ball.json
+*.ttcut.game.json
 *.ttcut.ball.png
 *.ttcut.proxy*.mp4*
 training/

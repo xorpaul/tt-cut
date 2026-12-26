@@ -728,6 +728,47 @@ def load_settings() -> dict:
     return cfg
 
 
+# what belongs to one match and is kept next to its videos
+GAME_KEYS = ("match_type", "report_url", "report_match", "event", "game", "top", "bottom", "top_color", "bottom_color",
+             "auto_colors", "set_scores", "first_server", "best_of", "points", "output")
+
+
+def game_path(video: str) -> Path:
+    return Path(video).with_suffix(".ttcut.game.json")
+
+
+def save_game(cfg: dict, swap: bool = False) -> None:
+    """Keep the details of the match next to each of its videos."""
+    for video in cfg["videos"]:
+        d = {k: cfg[k] for k in GAME_KEYS}
+        if d["output"] and Path(d["output"]).parent == Path(video).parent:
+            d["output"] = Path(d["output"]).name                 # still right when the folder is moved
+        d.update(swap=swap, videos=[Path(x).name for x in cfg["videos"]])
+        game_path(video).write_text(json.dumps(d, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def load_game(videos: list[str]) -> dict | None:
+    """The details kept for the first of these videos that has some."""
+    for video in videos:
+        try:
+            d = json.loads(game_path(video).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(d, dict):
+            continue
+        out = {k: d[k] for k in GAME_KEYS if type(d.get(k)) is type(DEFAULTS[k])}
+        if out.get("match_type", "free") not in MATCH_TYPES:
+            del out["match_type"]
+        if out.get("output"):
+            path = Path(video).parent / out["output"]            # an absolute path stays as it is
+            out["output"] = str(path if path.parent.is_dir() else Path(video).with_name(path.name))
+        names = d.get("videos")
+        out["videos"] = [x for x in names if isinstance(x, str)] if isinstance(names, list) else []
+        out["swap"] = d.get("swap") is True
+        return out
+    return None
+
+
 def work_area(width: int, height: int) -> tuple[int, int, int, int]:
     """x, y, width, height of the screen without the taskbar."""
     if os.name == "nt":
@@ -853,10 +894,40 @@ def main() -> None:
     def add_videos():
         files = filedialog.askopenfilenames(title="Videos wählen",
                                             filetypes=[("Videos", "*.mp4 *.MP4 *.mov *.MOV"), ("Alle", "*.*")])
+        first = videos.size() == 0
         for f in files:
             videos.insert("end", f)
+        game = load_game(list(files))
+        if first and game:
+            show_game(game)
+            missing = [n for n in game["videos"] if n not in {Path(f).name for f in files}]
+            log("Spieldetails von diesem Video geladen." + (
+                f" Zum Spiel gehören auch: {', '.join(missing)}" if missing else ""))
+        elif first and files and (v["top"].get() or v["bottom"].get()):
+            log("Für dieses Video sind noch keine Spieldetails gespeichert, es stehen noch die vom letzten Spiel da: "
+                "bitte prüfen, auch die Ausgabedatei.")
+        elif game and any(game.get(k, "") != v[k].get() for k in ("event", "game", "top", "bottom")):
+            log("Zu den neuen Videos sind andere Spieldetails gespeichert. Zum Laden erst alle Videos aus der Liste "
+                "entfernen und diese dann neu hinzufügen.")
         if files and not v["output"].get():
             v["output"].set(str(Path(files[0]).with_name("schnitt.mp4")))
+
+    def show_game(game: dict):
+        state.update(report=None, matches=[], pick=None)      # the report of the last match
+        match_box["values"] = []
+        for k in GAME_KEYS:
+            if k in game and k != "points":
+                v[k].set(game[k])
+        swap.set(game["swap"])
+        points.delete("1.0", "end")
+        points.insert("1.0", game.get("points", ""))
+        show_type()
+
+    def keep_game(c: dict):
+        try:
+            save_game(c, swap.get())
+        except OSError as e:
+            log(f"Spieldetails konnten nicht neben den Videos gespeichert werden: {e}")
 
     def remove_videos():
         for i in reversed(videos.curselection()):
@@ -1243,6 +1314,11 @@ def main() -> None:
     logbox.pack(fill="both", expand=True, pady=(6, 0))
     state["model"] = None
 
+    def paint_bars(finished: bool, *bars):
+        """Blue while something is going on, green when all of it is done."""
+        for b in bars:
+            b.configure(style=f"{'Done' if finished else 'Run'}.Horizontal.TProgressbar")
+
     def show_progress():
         m = state["model"]
         bar_all["value"] = m.overall * 1000
@@ -1308,6 +1384,7 @@ def main() -> None:
             messagebox.showerror("Eingaben prüfen", "\n".join(errs))
             return
         save_settings(c)
+        keep_game(c)
         match_file = None
         if c["scoreboard"]:
             match_file = Path(c["output"]).with_suffix(".match.json")
@@ -1337,6 +1414,7 @@ def main() -> None:
         state["after"] = after
         state["cancel"] = False
         table.delete(*table.get_children())
+        paint_bars(False, bar_all, bar_step)
         show_progress()
         set_running(True)
         status.configure(text="läuft …")
@@ -1388,6 +1466,7 @@ def main() -> None:
             messagebox.showerror("Eingaben prüfen", "\n".join(errs))
             return
         save_settings(c)
+        keep_game(c)
         state["review"] = None
         log("Schnitt prüfen: die Seite öffnet sich im Browser, sobald alle Videos analysiert sind.")
 
@@ -1515,6 +1594,11 @@ def main() -> None:
                     if state["model"]:
                         state["model"].title = ""            # also after an error or "Abbrechen"
                         show_progress()
+                    if data == 0 and not state["cancel"]:
+                        paint_bars(True, bar_all, bar_step)
+                        for b, pct in ((bar_all, pct_all), (bar_step, pct_step)):
+                            b["value"] = 1000
+                            pct.configure(text="100 %")
                     status.configure(text=(state["model"] and state["model"].step_text or "fertig") if data == 0
                                      else f"beendet mit Fehler {data}")
                     log(f"--- fertig (Code {data}) ---")
@@ -1750,7 +1834,7 @@ def main() -> None:
             or v["youtube_client"].get())).grid(row=1, column=2)
         up_btn = ttk.Button(fu, text="Hochladen", command=lambda: begin())
         up_btn.grid(row=2, column=0, pady=(6, 0))
-        bar = ttk.Progressbar(fu, maximum=1000)
+        bar = ttk.Progressbar(fu, maximum=1000, style="Run.Horizontal.TProgressbar")
         bar.grid(row=2, column=1, columnspan=2, sticky="ew", padx=4, pady=(6, 0))
         up_lbl = ttk.Label(fu, text="Einrichtung der Zugangsdatei: siehe README, „YouTube“")
         up_lbl.grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
@@ -1807,6 +1891,8 @@ def main() -> None:
             save_settings(current())
             up.update(stop=False, busy=True, part=0.0, left=None, at=time.monotonic())
             up_btn.configure(text="Abbrechen")
+            bar.configure(value=0)
+            paint_bars(False, bar)
             up_lbl.configure(text="Verbinde … beim ersten Mal öffnet sich der Browser für die Anmeldung.")
             show_title()
             t0 = time.monotonic()
@@ -1837,6 +1923,8 @@ def main() -> None:
                     up_btn.configure(text="Hochladen")
                     up_lbl.configure(text=msg)
                     if vid:
+                        bar.configure(value=1000)
+                        paint_bars(True, bar)
                         up_btn.configure(state="disabled")          # not twice
                         webbrowser.open(youtube.studio_url(vid))
                 post(finish)
@@ -2346,7 +2434,6 @@ def main() -> None:
                 style.map(w, background=[("active", bg)])
             style.map("TCombobox", fieldbackground=[("readonly", inp)], foreground=[("readonly", fg)],
                       selectbackground=[("readonly", inp)])
-            style.configure("TProgressbar", background=accent)
             style.configure("Treeview", background=inp, fieldbackground=inp, foreground=fg)
             style.configure("Treeview.Heading", background=surface, foreground=fg)
             style.map("Treeview", background=[("selected", accent)], foreground=[("selected", "#ffffff")])
@@ -2367,6 +2454,17 @@ def main() -> None:
             form.configure(bg=light_root_bg)
             dark_btn.configure(text="🌙 Dunkel" if _ICONS else "Dunkel")
             req_lbl.configure(foreground="#c00000")
+        # The bars of Windows are always green and ignore colours: use those of "clam" in every theme.
+        # Elements and layouts belong to the theme, so they are made once for each.
+        if "ttcut.pbar" not in style.element_names():
+            style.element_create("ttcut.trough", "from", "clam", "Horizontal.Progressbar.trough")
+            style.element_create("ttcut.pbar", "from", "clam", "Horizontal.Progressbar.pbar")
+        for kind, color in (("Run", c.get("accent", "#1a73c8")), ("Done", "#2ea043")):
+            name = f"{kind}.Horizontal.TProgressbar"
+            style.layout(name, [("ttcut.trough", {"sticky": "nswe", "children": [
+                ("ttcut.pbar", {"side": "left", "sticky": "ns"})]})])
+            style.configure(name, background=color, lightcolor=color, darkcolor=color, thickness=18,
+                            troughcolor=c.get("surface", "#e6e6e6"), bordercolor=c.get("border", "#bcbcbc"))
         # drop-down lists of comboboxes (created when first opened; already opened ones keep their colours)
         root.option_add("*TCombobox*Listbox.background", c.get("input", "white"))
         root.option_add("*TCombobox*Listbox.foreground", c.get("fg", "black"))
