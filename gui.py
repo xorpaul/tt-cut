@@ -125,6 +125,22 @@ def title_for(cfg: dict) -> str:
     return ": ".join(p for p in parts if p)
 
 
+def free_youtube_text(cfg: dict) -> tuple[str, str]:
+    """Title and description of the video of a match without a click-tt report.
+    The player from the filter comes last, as for league matches; only last
+    names when the title gets too long for YouTube."""
+    sides = [[n.strip() for n in cfg.get(k, "").split("/") if n.strip()] for k in ("top", "bottom")]
+    if any(plays_in(n, cfg.get("player_filter", "")) for n in sides[0]):
+        sides.reverse()
+
+    def title(short: bool) -> str:
+        pair = " - ".join("/".join(n.split()[-1] if short else n for n in side) for side in sides if side)
+        return ", ".join(x for x in (title_for(cfg), pair) if x)
+    head = title(False) if len(title(False)) <= 100 else title(True)
+    lines = [*sides[0], *sides[1], cfg.get("event", "").strip(), cfg.get("game", "").strip()]
+    return head, "\n".join(x for x in lines if x)
+
+
 def plays_in(pair: str, name: str) -> bool:
     """Is this player in "A / B – C / D"? All words of the name must belong
     to the same person, in any order ("Paul Andreas", "Paul, Andreas")."""
@@ -925,6 +941,7 @@ def main() -> None:
     ttk.Entry(other, textvariable=v["event"]).grid(row=0, column=1, sticky="ew", padx=4)
     ttk.Label(other, text="Runde / Spiel:").grid(row=1, column=0, sticky="w")
     ttk.Entry(other, textvariable=v["game"]).grid(row=1, column=1, sticky="ew", padx=4)
+    ttk.Button(other, text="YouTube…", command=lambda: youtube_window()).grid(row=1, column=2, sticky="w")
     other.columnconfigure(1, weight=1)
 
     common = ttk.Frame(fm)
@@ -1296,8 +1313,8 @@ def main() -> None:
             match_file = Path(c["output"]).with_suffix(".match.json")
             match_file.write_text(json.dumps(match_dict(c), indent=2, ensure_ascii=False), encoding="utf-8")
             log(f"Match-Datei: {match_file}")
-        def done():                     # league match finished: offer title, description and upload
-            if dry_run or c["match_type"] != "league" or not state["report"] or match_box.current() < 0:
+        def done():                     # match finished: offer title, description and upload
+            if dry_run or c["match_type"] == "league" and (not state["report"] or match_box.current() < 0):
                 return
             if c["scoreboard"]:
                 root.after(300, youtube_window)
@@ -1598,8 +1615,11 @@ def main() -> None:
             threading.Thread(target=work, daemon=True).start()
         show(pos[0])
 
-    # ---- title and description for YouTube, with the QTTR values of the players
+    # ---- title and description for YouTube, for league matches with the QTTR values of the players
     def youtube_window():
+        if v["match_type"].get() != "league":
+            youtube_for(None, None)
+            return
         i = match_box.current()
         if state["report"] is not None and i >= 0:
             youtube_for(state["report"], state["matches"][i])
@@ -1623,17 +1643,19 @@ def main() -> None:
         threading.Thread(target=work, daemon=True).start()
 
     def youtube_for(rep, m):
+        """rep and m: click-tt report and match, None for other matches."""
         own = v["player_filter"].get().strip()
         win = tk.Toplevel(root)
-        win.title(f"YouTube – {m.label}")
+        win.title(f"YouTube – {m.label if m else title_for(current()) or 'Spiel'}")
         win.configure(bg=colors()["bg"])
         body = ttk.Frame(win, padding=10)
         body.pack(fill="both", expand=True)
         body.columnconfigure(1, weight=1)
-        names = m.home + m.away
+        names = m.home + m.away if m else []
         values = {n: tk.StringVar() for n in names}
         kinds: dict = {}
-        ttk.Label(body, text="QTTR:").grid(row=0, column=0, sticky="nw")
+        if m:
+            ttk.Label(body, text="QTTR:").grid(row=0, column=0, sticky="nw")
         ratings = ttk.Frame(body)
         ratings.grid(row=0, column=1, sticky="w", padx=4)
         for r, n in enumerate(names):
@@ -1641,7 +1663,7 @@ def main() -> None:
             ttk.Label(ratings, text=n).grid(row=r, column=1, sticky="w", padx=6)
             kinds[n] = ttk.Label(ratings, text="", style="Muted.TLabel")
             kinds[n].grid(row=r, column=2, sticky="w", padx=6)
-        info = ttk.Label(body, text="QTTR-Werte werden geladen …", style="Muted.TLabel")
+        info = ttk.Label(body, text="QTTR-Werte werden geladen …" if m else "Titel und Beschreibung sind hier änderbar.", style="Muted.TLabel")
         info.grid(row=1, column=1, sticky="w", padx=4, pady=(2, 8))
         ttk.Label(body, text="Titel:").grid(row=2, column=0, sticky="w")
         title = tk.StringVar()
@@ -1671,7 +1693,7 @@ def main() -> None:
 
         def fill(*_):
             q_now = {n: int(x.get()) if x.get().strip().isdigit() else None for n, x in values.items()}
-            t, d = report.youtube_text(rep, m, q_now, own)
+            t, d = report.youtube_text(rep, m, q_now, own) if m else free_youtube_text(current())
             title.set(t)
             desc.delete("1.0", "end")
             desc.insert("1.0", d)
@@ -1701,7 +1723,8 @@ def main() -> None:
                 info.configure(text=err or ("Nicht gefunden: " + ", ".join(missing) if missing else
                                             "Werte von mytischtennis.de, hier änderbar."))
             q.put(("call", apply))
-        threading.Thread(target=work, daemon=True).start()
+        if m:
+            threading.Thread(target=work, daemon=True).start()
 
         # upload
         up = {"stop": False, "busy": False}
@@ -1770,6 +1793,9 @@ def main() -> None:
                                      parent=win)
                 return
             head, text = title.get().strip(), desc.get("1.0", "end").strip()
+            if not head:
+                messagebox.showerror("Hochladen", "Bitte einen Titel eintragen.", parent=win)
+                return
             try:
                 client = youtube.load_client(Path(v["youtube_client"].get()))
             except RuntimeError as e:
