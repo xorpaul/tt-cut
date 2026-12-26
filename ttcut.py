@@ -864,6 +864,8 @@ def media_duration(path: Path) -> float:
 
 
 AUDIO_MIX = {"mono": "0.5*c0+0.5*c1", "left": "c0", "right": "c1"}
+DENOISE = {"light": 4, "strong": 12}                     # noise reduction in dB
+HUM = ["highpass=f=80"] * 2                              # 24 dB per octave: ventilation and motors hum at 40 to 50 Hz
 VOLUME = {"low": -24, "medium": -20, "high": -16}        # loudness in LUFS
 
 
@@ -871,8 +873,9 @@ VOLUME = {"low": -24, "medium": -20, "high": -16}        # loudness in LUFS
 class Sound:
     """What to do with the sound; with the defaults it is copied."""
     mix: str = "keep"            # keep, mono, left, right
-    denoise: bool = False
+    denoise: str = "keep"        # keep or a key of DENOISE
     volume: str = "keep"         # keep or a key of VOLUME
+    hum: bool = False            # take away the hum
 
 
 def loudness(pcm: bytes, af: str) -> float:
@@ -909,11 +912,14 @@ def audio_args(sound: Sound, clips: list[Path]) -> list[str]:
     left, right = loudness(some, dual["left"]), loudness(some, dual["right"])
     mix = sound.mix if channels == {2} else "keep"
     chain, late = [dual[mix]] if mix != "keep" else [], 240       # samples the filters come late (limiter)
-    if sound.denoise:
+    if sound.hum:
+        chain += HUM
+    if sound.denoise != "keep":
         v = {"mono": x.mean(1), "left": x[:, 0], "right": x[:, 1],
              "keep": x[:, 0] if left >= right else x[:, 1]}[mix]
         # afftdn wants the noise between -80 and -20 dB: bring it to -50 first
-        chain += ["highpass=f=80", f"volume={-50 - noise(v):.1f}dB", "afftdn=nr=12:nf=-45"]
+        chain += [*([] if sound.hum else HUM[:1]), f"volume={-50 - noise(v):.1f}dB",
+                  f"afftdn=nr={DENOISE[sound.denoise]}:nf=-45"]
         late += 1200
     before = loudness(some, "anull")
     target = VOLUME.get(sound.volume, before)
@@ -923,7 +929,9 @@ def audio_args(sound: Sound, clips: list[Path]) -> list[str]:
     text = {"keep": "Kanäle unverändert", "mono": "beide Kanäle gemischt", "left": "nur linker Kanal",
             "right": "nur rechter Kanal"}[mix]
     print(f"Ton: links {left:.0f} LUFS, rechts {right:.0f} LUFS; {text}"
-          + (", Rauschen unterdrückt" if sound.denoise else "") + f"; Lautstärke {before:.0f} -> {target:.0f} LUFS",
+          + (", Brummen entfernt" if sound.hum else "")
+          + {"light": ", Rauschen leicht gemindert", "strong": ", Rauschen stark gemindert"}.get(sound.denoise, "")
+          + f"; Lautstärke {before:.0f} -> {target:.0f} LUFS",
           file=sys.stderr)
     REP.event("audio", **asdict(sound), left=left, right=right, before=before, target=target, gain_db=round(gain, 1))
     # aresample: the clips do not end exactly with an audio frame, without it sound and picture drift apart
@@ -2250,7 +2258,9 @@ def main() -> None:
     c.add_argument("--keep-clips", action="store_true")
     c.add_argument("--audio", choices=["keep", "mono", "left", "right"], default="keep",
                    help="sound: unchanged, both channels mixed to mono, or only the left / right one on both sides")
-    c.add_argument("--denoise", action="store_true", help="reduce noise and rumble a little")
+    c.add_argument("--dehum", action="store_true", help="take away hum below 80 Hz (ventilation, motors)")
+    c.add_argument("--denoise", nargs="?", choices=["keep", *DENOISE], default="keep", const="strong",
+                   help="reduce noise; costs some of the high tones, strong (without a value) more than light")
     c.add_argument("--volume", choices=["keep", *VOLUME], default="keep",
                    help="loudness: unchanged, or " + ", ".join(f"{k} = {v} LUFS" for k, v in VOLUME.items()))
     add_scoreboard(c)
@@ -2358,7 +2368,9 @@ def main() -> None:
     r.add_argument("--keep-clips", action="store_true")
     r.add_argument("--audio", choices=["keep", "mono", "left", "right"], default="keep",
                    help="sound: unchanged, both channels mixed to mono, or only the left / right one on both sides")
-    r.add_argument("--denoise", action="store_true", help="reduce noise and rumble a little")
+    r.add_argument("--dehum", action="store_true", help="take away hum below 80 Hz (ventilation, motors)")
+    r.add_argument("--denoise", nargs="?", choices=["keep", *DENOISE], default="keep", const="strong",
+                   help="reduce noise; costs some of the high tones, strong (without a value) more than light")
     r.add_argument("--volume", choices=["keep", *VOLUME], default="keep",
                    help="loudness: unchanged, or " + ", ".join(f"{k} = {v} LUFS" for k, v in VOLUME.items()))
     add_hw(r)
@@ -2595,7 +2607,7 @@ def cut_or_run(args, default_csv) -> None:
                           (args.logo, args.logo_height, args.logo_pos) if args.logo else None,
                           grade_filter(args.saturation, args.contrast) if args.saturation or args.contrast else "", colors)
     cut(plans, args.output, args.keep_clips, overlay, title,
-        Sound(args.audio, args.denoise, args.volume))
+        Sound(args.audio, args.denoise, args.volume, args.dehum))
     size = args.output.stat().st_size if args.output.exists() else None
     REP.event("written", output=str(args.output), bytes=size)
     print(f"written {args.output}")

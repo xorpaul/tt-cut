@@ -122,9 +122,10 @@ Das Einbrennen kodiert das Video neu. Auf der CPU (`libx264`) dauert das in 4K e
 | Option | Standard | Bedeutung |
 |---|---|---|
 | `--encoder` | `libx264` | `h264_nvenc` / `hevc_nvenc` für NVIDIA |
-| `--audio` | `keep` | Ton (die drei Ton-Optionen gehen auch ohne Scoreboard): unverändert, `mono` (beide Kanäle mischen), `left` / `right` (nur dieser Kanal auf beiden Seiten) |
+| `--audio` | `keep` | Ton (die Ton-Optionen gehen auch ohne Scoreboard): unverändert, `mono` (beide Kanäle mischen), `left` / `right` (nur dieser Kanal auf beiden Seiten) |
 | `--volume` | `keep` | Lautheit: `low` −24, `medium` −20, `high` −16 LUFS |
-| `--denoise` | aus | Rauschen und Brummen etwas mindern, abgestimmt auf den gemessenen Rauschpegel |
+| `--dehum` | aus | Brummen entfernen (Hochpass bei 80 Hz, z. B. gegen Lüftung oder Motoren); Stimmen und Ballgeräusche bleiben, wie sie sind |
+| `--denoise` | `keep` | Rauschen mindern, abgestimmt auf den gemessenen Rauschpegel: `light` oder `strong` (auch ohne Wert). Der Ton verliert dabei Höhen, mit `strong` klingt er dumpfer |
 | `--scoreboard-width` | 0,35 | Breite als Anteil der Videobreite |
 | `--scoreboard-pos` | `tl` | Ecke: `tl`, `tr`, `bl`, `br` |
 | `--auto-colors` | – | Trikotfarben aus dem Video nehmen (nur Einzel; wer oben steht, folgt aus dem ersten Aufschlag). Sonst gelten die Farben der Match-Datei |

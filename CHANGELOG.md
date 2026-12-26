@@ -68,6 +68,7 @@ All notable changes to this project are documented in this file. The format is b
 - Review: button "Keine Tafel im Bild: Suche abbrechen" ends the search for a scoreboard at once, in all videos of the match.
 - "Schnitt prüfen…": set where a set begins, or that none begins there (`W` or the button below the video), when pauses and changes of ends did not tell. It counts for the score, the scoreboard and the cut, and the timeline marks the starts of the sets.
 - `ball.py`: follows the ball to see who won a rally, when the score is guessed: the player on whose half of the table it bounced last loses the rally. The table is found by its lines and the net, for a camera behind one of the corners of the table, and checked with the ball (it has to bounce on one half after the other). It runs in the background of "Schnitt prüfen…" and before cutting, with percent and remaining time, can be cancelled (what is done counts), and its result is kept in `<video>.ttcut.ball.json`; only rallies that were added or moved are looked at again. Decoded on the graphics card with `--hwaccel cuda`; what the card cannot read is read by the processor, and what cannot be read at all is tried again next time. Needs a video with about 60 frames per second, otherwise the winners are guessed from the poses as before. `--no-ball` or the checkbox in the GUI turns it off; `python ball.py VIDEO` draws the table and the bounces it found.
+- Sound: `--dehum` or "Brummen entfernen" in the GUI takes away hum below 80 Hz (ventilation, motors) and leaves the high tones as they are.
 
 ### Changed
 
@@ -78,6 +79,7 @@ All notable changes to this project are documented in this file. The format is b
 - When there are as many set scores as videos, every video is one set (the long pause at the change of ends in the deciding set no longer splits it).
 - `run` analyses videos again whose analysis has no pose file yet.
 - `from-edit` writes no label file for source videos that are not in the edit.
+- Sound: noise reduction has two levels, `--denoise light` and `--denoise strong` (as before, also without a value), because it costs high tones; in the GUI "Rauschen mindern" is a choice now.
 - Default padding is `--pre 0.5` / `--post 2.0` (was 1.0 / 1.0), measured against a hand-made edit: rallies there end about 2 s later than detected.
 
 ### Fixed

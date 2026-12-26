@@ -97,7 +97,8 @@ DEFAULTS = {
     "detector": "",
     "keep_clips": False,
     "audio": "keep",
-    "denoise": False,
+    "dehum": False,
+    "denoise": "keep",
     "volume": "keep",
     "detector_padding": False,
     "keep_end": True,
@@ -115,6 +116,7 @@ DEFAULTS = {
 AUDIO = {"keep": "unverändert", "mono": "Mono: beide Kanäle mischen", "left": "Mono: nur linker Kanal",
          "right": "Mono: nur rechter Kanal"}
 VOLUME = {"keep": "unverändert", "low": "leise", "medium": "mittel", "high": "laut"}
+DENOISE = {"keep": "aus", "light": "leicht", "strong": "stark (dumpfer)"}
 CORNERS = {"tl": "oben links", "tr": "oben rechts", "bl": "unten links", "br": "unten rechts"}
 
 
@@ -445,8 +447,10 @@ def build_command(cfg: dict, match_file: Path | None, dry_run: bool = False) -> 
         args += ["--encoder", cfg["encoder"]]
     if cfg.get("audio", "keep") != "keep":
         args += ["--audio", cfg["audio"]]
-    if cfg.get("denoise"):
-        args.append("--denoise")
+    if cfg.get("dehum"):
+        args.append("--dehum")
+    if cfg.get("denoise", "keep") != "keep":
+        args += ["--denoise", cfg["denoise"]]
     if cfg.get("volume", "keep") != "keep":
         args += ["--volume", cfg["volume"]]
     if not cfg.get("keep_end", True):
@@ -703,6 +707,8 @@ def load_settings() -> dict:
         cfg.update(json.loads(SETTINGS.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         pass
+    if isinstance(cfg["denoise"], bool):         # settings of older versions
+        cfg["denoise"] = "strong" if cfg["denoise"] else "keep"
     return cfg
 
 
@@ -869,8 +875,8 @@ def main() -> None:
     fsnd.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(6, 0))
     ttk.Label(fsnd, text="Ton:").pack(side="left")
 
-    def choice(key: str, names: dict, width: int):
-        box = ttk.Combobox(fsnd, values=list(names.values()), width=width, state="readonly")
+    def choice(key: str, names: dict, width: int, frame=fsnd):
+        box = ttk.Combobox(frame, values=list(names.values()), width=width, state="readonly")
         box.pack(side="left", padx=4)
         box.set(names.get(v[key].get(), names["keep"]))
 
@@ -881,7 +887,11 @@ def main() -> None:
     choice("audio", AUDIO, 27)
     ttk.Label(fsnd, text="Lautstärke:").pack(side="left", padx=(8, 0))
     choice("volume", VOLUME, 11)
-    ttk.Checkbutton(fsnd, text="Rauschen mindern", variable=v["denoise"]).pack(side="left", padx=8)
+    fnoise = ttk.Frame(fv)
+    fnoise.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+    ttk.Checkbutton(fnoise, text="Brummen entfernen", variable=v["dehum"]).pack(side="left")
+    ttk.Label(fnoise, text="Rauschen mindern:").pack(side="left", padx=(16, 0))
+    choice("denoise", DENOISE, 15, fnoise)
 
     # match type
     fm = ttk.LabelFrame(left, text="Spiel", padding=6)
