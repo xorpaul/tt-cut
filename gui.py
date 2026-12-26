@@ -84,6 +84,8 @@ DEFAULTS = {
     "scoreboard_width": "0.35",
     "saturation": "0",
     "contrast": "0",
+    "warmth": "0",
+    "tint": "0",
     "device": "auto",
     "hwaccel": "none",
     "encoder": "libx264",
@@ -337,8 +339,37 @@ def boost_percent(cfg: dict, key: str) -> int:
         return 0
 
 
-def graded(img, saturation: int, contrast: int):
+MAX_BALANCE = 30
+
+
+def balance_percent(cfg: dict, key: str) -> int:
+    """warmth or tint from the settings, -30 to 30."""
+    try:
+        return min(MAX_BALANCE, max(-MAX_BALANCE, round(float(cfg[key]))))
+    except (ValueError, OverflowError):
+        return 0
+
+
+def balance_from(pixels: list[tuple[int, int, int]]) -> tuple[int, int] | None:
+    """Warmth and tint that make these pixels grey; None when they are too
+    dark, overexposed or too colourful to be something white."""
+    r, g, b = (sum(p[i] for p in pixels) / len(pixels) for i in range(3))
+    y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    if y < 50 or max(r, g, b) > 252:
+        return None
+    red, blue = 100 * (y - r) / y, 100 * (y - b) / y
+    warmth, tint = round((red - blue) / 2), round((red + blue) / 2)
+    return (warmth, tint) if max(abs(warmth), abs(tint)) <= MAX_BALANCE else None
+
+
+def graded(img, saturation: int, contrast: int, warmth: int = 0, tint: int = 0):
     """The RGB picture as grade_filter() in ttcut.py changes the video."""
+    if warmth or tint:
+        red, blue = (tint + warmth) / 100, (tint - warmth) / 100
+        luma = (0.2126, 0.7152, 0.0722)
+        green = -(luma[0] * red + luma[2] * blue) / luma[1]      # the brightness stays
+        img = img.convert("RGB", [x for i, add in enumerate((red, green, blue)) for x in
+                                  (*(add * w + (i == j) for j, w in enumerate(luma)), 0)])
     if not saturation and not contrast:
         return img
     k, s = 1 + contrast / 100, 1 + saturation / 100
@@ -353,7 +384,8 @@ def board_preview(frame, cfg: dict, percent: int):
     from scoreboard import Match, Renderer, State, board_place, load_logo
     out = frame.convert("RGB")
     if cfg["scoreboard"]:
-        out = graded(out, boost_percent(cfg, "saturation"), boost_percent(cfg, "contrast"))
+        out = graded(out, boost_percent(cfg, "saturation"), boost_percent(cfg, "contrast"),
+                     balance_percent(cfg, "warmth"), balance_percent(cfg, "tint"))
     if cfg["logo"] and Path(cfg["logo_file"]).is_file():
         logo = load_logo(Path(cfg["logo_file"]), out.height, float(cfg["logo_height"]))
         out.paste(logo, board_place(*out.size, *logo.size, cfg["logo_pos"]), logo)
@@ -455,6 +487,9 @@ def build_command(cfg: dict, match_file: Path | None, dry_run: bool = False) -> 
         for key in ("saturation", "contrast"):
             if boost_percent(cfg, key):
                 args += [f"--{key}", str(boost_percent(cfg, key))]
+        for key in ("warmth", "tint"):
+            if balance_percent(cfg, key):
+                args.append(f"--{key}={balance_percent(cfg, key)}")
         if cfg.get("guess_points"):
             args += ["--guess-points", *([] if cfg.get("follow_ball") else ["--no-ball"])]
     if cfg["logo"] and not dry_run:
@@ -731,7 +766,7 @@ def load_settings() -> dict:
 
 # what belongs to one match and is kept next to its videos
 GAME_KEYS = ("match_type", "report_url", "report_match", "event", "game", "top", "bottom", "top_color", "bottom_color",
-             "auto_colors", "set_scores", "first_server", "best_of", "points", "output")
+             "auto_colors", "set_scores", "first_server", "best_of", "points", "output", "warmth", "tint")
 
 
 def game_path(video: str) -> Path:
@@ -1190,10 +1225,11 @@ def main() -> None:
             return 35
 
     def show_size(*_):
-        c = {k: v[k].get() for k in ("saturation", "contrast")}
+        c = {k: v[k].get() for k in ("saturation", "contrast", "warmth", "tint")}
+        white = balance_percent(c, "warmth") or balance_percent(c, "tint")
         size_lbl.configure(text=f"Größe: {board_percent()} % der Videobreite, Farbe +{boost_percent(c, 'saturation')} %, "
-                                f"Kontrast +{boost_percent(c, 'contrast')} %")
-    for name in ("scoreboard_width", "saturation", "contrast"):
+                                f"Kontrast +{boost_percent(c, 'contrast')} %" + (", Weißabgleich" if white else ""))
+    for name in ("scoreboard_width", "saturation", "contrast", "warmth", "tint"):
         v[name].trace_add("write", show_size)
     show_size()
 
@@ -2118,12 +2154,35 @@ def main() -> None:
             text.grid(row=row, column=2, columnspan=3, sticky="w", pady=(6, 0))
             boosts.append((key, slider, text))
 
+        for row, (key, name) in enumerate((("warmth", "Wärme:"), ("tint", "Tönung:")), 5):
+            def shift(value, key=key):
+                p = round(float(value))
+                if p != balance_percent(current(), key):
+                    v[key].set(str(p))
+            ttk.Label(bar, text=name).grid(row=row, column=0, sticky="w", pady=(6, 0))
+            slider = ttk.Scale(bar, from_=-MAX_BALANCE, to=MAX_BALANCE, length=300,
+                               value=balance_percent(current(), key), command=shift)
+            slider.grid(row=row, column=1, padx=4, pady=(6, 0))
+            text = ttk.Label(bar)
+            text.grid(row=row, column=2, sticky="w", pady=(6, 0))
+            boosts.append((key, slider, text))
+
+        def no_balance():
+            v["warmth"].set("0")
+            v["tint"].set("0")
+        ttk.Button(bar, text="Weißabgleich zurücksetzen", command=no_balance).grid(
+            row=5, column=3, columnspan=2, sticky="w", padx=(12, 0), pady=(6, 0))
+        words = {"warmth": ("kälter", "wärmer"), "tint": ("grüner", "weniger grün")}
+
         def show_boosts(*_):                        # only with the scoreboard: else the video is not encoded again
             on = v["scoreboard"].get()
             for key, slider, text in boosts:
                 slider.state(["!disabled" if on else "disabled"])
-                p = boost_percent(current(), key)
-                text.configure(text=(f"+{p} %" if p else "wie aufgenommen") if on else "nur mit „Scoreboard einbrennen“")
+                p = (balance_percent if key in words else boost_percent)(current(), key)
+                if round(float(slider.get())) != p:         # white was clicked, or reset
+                    slider.configure(value=p)
+                says = f"{words[key][p > 0]} {abs(p)} %" if key in words else f"+{p} %"
+                text.configure(text=(says if p else "wie aufgenommen") if on else "nur mit „Scoreboard einbrennen“")
         show_boosts()
 
         pick = ttk.Frame(win, padding=(8, 0, 8, 8))
@@ -2134,6 +2193,10 @@ def main() -> None:
                           ("bottom_color", v["bottom"].get().strip() or "Spieler unten")):
             ttk.Radiobutton(pick, text=name, value=key, variable=pipette).pack(side="left", padx=(8, 2))
         ttk.Label(pick, text="(von Hand ändern: Farbfeld „Trikot“ im Hauptfenster)").pack(side="left", padx=8)
+        ttk.Radiobutton(pick, text="Weißabgleich: etwas Weißes oder Graues anklicken", value="white",
+                        variable=pipette).pack(side="left", padx=(16, 2))
+        pick_lbl = ttk.Label(pick, text="")
+        pick_lbl.pack(side="left", padx=8)
         pic = tk.Label(win, borderwidth=0, highlightthickness=0, bg=colors()["bg"])
         pic.pack(padx=8, pady=(0, 8))
 
@@ -2201,16 +2264,25 @@ def main() -> None:
             if f is None or not (0 <= e.x < f.width and 0 <= e.y < f.height):
                 return
             box = (max(0, e.x - 4), max(0, e.y - 4), min(f.width, e.x + 5), min(f.height, e.y + 5))
+            pixels = [f.getpixel((x, y)) for x in range(box[0], box[2]) for y in range(box[1], box[3])]
+            if pipette.get() == "white":
+                found = balance_from(pixels) if v["scoreboard"].get() else None
+                pick_lbl.configure(text="" if found else "nur mit „Scoreboard einbrennen“" if not v["scoreboard"].get()
+                                   else "zu dunkel, zu hell oder zu bunt, bitte andere Stelle")
+                if found:
+                    v["warmth"].set(str(found[0]))
+                    v["tint"].set(str(found[1]))
+                return
             v["auto_colors"].set(False)          # chosen by hand: this counts
-            v[pipette.get()].set(main_color([f.getpixel((x, y)) for x in range(box[0], box[2])
-                                             for y in range(box[1], box[3])]))
+            v[pipette.get()].set(main_color(pixels))
         pic.bind("<Button-1>", pick_color)
 
         watched = [(v[k], v[k].trace_add("write", redraw)) for k in
                    ("scoreboard_width", "scoreboard_pos", "top_color", "bottom_color", "top", "bottom",
                     "event", "game", "first_server", "scoreboard", "logo", "logo_file", "logo_height", "logo_pos",
-                    "saturation", "contrast")]
-        watched += [(v[k], v[k].trace_add("write", show_boosts)) for k in ("scoreboard", "saturation", "contrast")]
+                    "saturation", "contrast", "warmth", "tint")]
+        watched += [(v[k], v[k].trace_add("write", show_boosts)) for k in
+                    ("scoreboard", "saturation", "contrast", "warmth", "tint")]
 
         def closed(e):
             if e.widget is win:

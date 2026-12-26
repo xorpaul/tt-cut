@@ -1507,14 +1507,24 @@ def encoder_args(encoder: str, on_gpu: bool = False) -> list[str]:
 BOARD_INPUT = ["-f", "concat", "-safe", "0", "-i", "scoreboard.txt"]
 
 
-def grade_filter(saturation: float, contrast: float) -> str:
-    """ffmpeg filter for more colour and contrast, both in percent. The same
-    sum as graded() in gui.py. Contrast spreads around the middle grey and
-    takes the colours along, as it would in RGB."""
+def grade_filter(saturation: float, contrast: float, warmth: float = 0, tint: float = 0) -> str:
+    """ffmpeg filter for white balance, more colour and contrast, all in percent.
+    The same sum as graded() in gui.py. Contrast spreads around the middle grey
+    and takes the colours along, as it would in RGB. White balance comes first
+    and adds colour in proportion to the brightness, so black stays black:
+    warmth means more red and less blue, tint more of both (less green)."""
+    balance = ""
+    if warmth or tint:
+        # share of the brightness -> Cr and Cb (BT.709), in steps of the whole range as colorcorrect counts
+        r = (tint + warmth) / 100 / 1.5748 * 224 / 255
+        b = (tint - warmth) / 100 / 1.8556 * 224 / 255
+        # it goes from the "low" value at Y = 0 to the "high" one at 255; the video has black at 16, white at 235
+        low, high = -16 / 219, 239 / 219
+        balance = f"colorcorrect=rl={r * low:.5f}:bl={b * low:.5f}:rh={r * high:.5f}:bh={b * high:.5f},"
     k = 1 + contrast / 100
     c = k * (1 + saturation / 100)
     uv = f"'clip((val-128)*{c:.4f}+128,16,240)'"
-    return f"scale=out_range=tv,format=yuv420p,lutyuv=y='clip((val-125.5)*{k:.4f}+125.5,16,235)':u={uv}:v={uv}"
+    return f"scale=out_range=tv,format=yuv420p,{balance}lutyuv=y='clip((val-125.5)*{k:.4f}+125.5,16,235)':u={uv}:v={uv}"
 
 
 def burn_args(joined: str, layers: list[tuple[list[str], int, int]], encoder: str, hwaccel: str,
@@ -2287,6 +2297,15 @@ def boost(s: str) -> float:
     return x
 
 
+MAX_BALANCE = 30
+
+
+def balance(s: str) -> float:
+    if not -MAX_BALANCE <= (x := float(s)) <= MAX_BALANCE:
+        raise argparse.ArgumentTypeError(f"-{MAX_BALANCE} to {MAX_BALANCE}")
+    return x
+
+
 def add_scoreboard(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--reviewed", action="store_true",
                     help="cut the rallies corrected with 'review' where a video has them")
@@ -2316,6 +2335,10 @@ def add_scoreboard(ap: argparse.ArgumentParser) -> None:
     for what, text in (("saturation", "stronger colours"), ("contrast", "more contrast, removes a grey veil")):
         g.add_argument(f"--{what}", type=boost, default=0, metavar="PERCENT",
                        help=f"{text}: 0 to {MAX_BOOST}, only with --scoreboard; scoreboard and logo stay as they are")
+    for what, text in (("warmth", "white balance: warmer (more red, less blue), negative: cooler"),
+                       ("tint", "white balance: against a green cast, negative: against a magenta cast")):
+        g.add_argument(f"--{what}", type=balance, default=0, metavar="PERCENT",
+                       help=f"{text}: -{MAX_BALANCE} to {MAX_BALANCE}, only with --scoreboard")
     g.add_argument("--font", help="regular font file (default: Helvetica-like system font)")
     g.add_argument("--font-bold", help="bold font file")
     if not any(a.dest == "hwaccel" for a in ap._actions):
@@ -2721,8 +2744,9 @@ def cut_or_run(args, default_csv) -> None:
     expected = parse_set_scores(args.expect) if args.expect else []
     if args.logo and not args.logo.is_file():    # say so before hours of work
         sys.exit(f"Logo nicht gefunden: {args.logo}")
-    if (args.saturation or args.contrast) and not args.scoreboard:
-        sys.exit("--saturation und --contrast gehen nur zusammen mit --scoreboard")
+    graded = args.saturation or args.contrast or args.warmth or args.tint
+    if graded and not args.scoreboard:
+        sys.exit("--saturation, --contrast, --warmth und --tint gehen nur zusammen mit --scoreboard")
     if args.logo and args.scoreboard and args.logo_pos == args.scoreboard_pos:
         sys.exit("Logo und Scoreboard liegen in derselben Ecke (--logo-pos, --scoreboard-pos)")
     match = None
@@ -2819,7 +2843,7 @@ def cut_or_run(args, default_csv) -> None:
         overlay = burn_in(plans, args.output, args.encoder, args.hwaccel, args.scoreboard, args.scoreboard_width,
                           args.scoreboard_pos, args.font, args.font_bold, title, sets,
                           (args.logo, args.logo_height, args.logo_pos) if args.logo else None,
-                          grade_filter(args.saturation, args.contrast) if args.saturation or args.contrast else "", colors)
+                          grade_filter(args.saturation, args.contrast, args.warmth, args.tint) if graded else "", colors)
     cut(plans, args.output, args.keep_clips, overlay, title,
         Sound(args.audio, args.denoise, args.volume, args.dehum))
     size = args.output.stat().st_size if args.output.exists() else None
