@@ -245,11 +245,16 @@ def qttr_at_match(rep: Report, names: list[str], today: date | None = None) -> d
     except (OSError, ValueError):
         store = {}
 
+    refused: list[TooManyRequests] = []
+
     def player(n: str) -> tuple[int | None, str]:
         if n not in rep.profiles:
             return None, ""
         try:
             return fetch_player(rep.profiles[n])
+        except TooManyRequests as e:
+            refused.append(e)
+            return None, ""
         except OSError:
             return None, ""
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -278,6 +283,8 @@ def qttr_at_match(rep: Report, names: list[str], today: date | None = None) -> d
         q, club = found[n]
         line_up = lineups.get(club, {}).get(n)
         out[n] = ((stored(n), EXACT) if stored(n) else (line_up, line_up_kind) if line_up else (q, TODAY))
+    if refused and not any(q for q, _ in out.values()):
+        raise refused[0]                                      # "not found" would be wrong
     return out
 
 

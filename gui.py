@@ -129,6 +129,8 @@ AUDIO = {"keep": "unverändert", "mono": "Mono: beide Kanäle mischen", "left": 
          "right": "Mono: nur rechter Kanal"}
 VOLUME = {"keep": "unverändert", "low": "leise", "medium": "mittel", "high": "laut"}
 DENOISE = {"keep": "aus", "light": "leicht", "strong": "stark (dumpfer)"}
+QTTR_KINDS = {"am Spieltag": "gültig am Spieltag", "Mannschaftsmeldung": "aus der Mannschaftsmeldung der Halbserie, etwas älter",
+              "heute": "heutiger Wert, bitte prüfen"}           # of report.qttr_at_match
 CORNERS = {"tl": "oben links", "tr": "oben rechts", "bl": "unten links", "br": "unten rechts"}
 
 
@@ -163,6 +165,12 @@ def side_qttr(names: str, values: str) -> dict[str, int]:
 def free_qttr(cfg: dict) -> dict[str, int]:
     return {**side_qttr(cfg.get("top", ""), cfg.get("top_qttr", "")),
             **side_qttr(cfg.get("bottom", ""), cfg.get("bottom_qttr", ""))}
+
+
+def qttr_text(names: str, values: dict) -> str:
+    """The text for the field of these players, values by name_key."""
+    found = [str(values.get(name_key(n)) or "") for n in split_names(names)]
+    return " / ".join(found) if any(found) else ""
 
 
 def known_qttr(names: str, store: str, today: date | None = None) -> str:
@@ -1035,7 +1043,7 @@ def main() -> None:
     v = {k: (tk.BooleanVar(value=val) if isinstance(val, bool) else tk.StringVar(value=str(val)))
          for k, val in cfg.items() if k not in ("videos", "points")}
     v["device"].set(device_label(cfg["device"]))
-    state = {"proc": None, "report": None, "matches": [], "after": None, "cancel": False, "pick": None}
+    state = {"proc": None, "report": None, "matches": [], "after": None, "cancel": False, "pick": None, "qttr": {}}
     q: queue.Queue = queue.Queue()
 
     def current() -> dict:
@@ -1283,24 +1291,23 @@ def main() -> None:
     common.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(6, 0))
     ttk.Label(common, text="Spieler oben:").grid(row=0, column=0, sticky="w")
     ttk.Label(common, text="Spieler unten:").grid(row=1, column=0, sticky="w")
-    qttr_fields = []
-
     def player_fields(row: int, side: str):
         box = ttk.Frame(common)
         box.grid(row=row, column=1, sticky="ew", padx=4)
         box.columnconfigure(0, weight=1)
         ttk.Entry(box, textvariable=v[side]).grid(row=0, column=0, sticky="ew")
-        extra = ttk.Frame(box)                   # the reports have the values themselves, see show_type
+        extra = ttk.Frame(box)
         extra.grid(row=0, column=1)
         ttk.Label(extra, text="QTTR:").pack(side="left", padx=(8, 4))
         ttk.Entry(extra, textvariable=v[side + "_qttr"], width=11).pack(side="left")
-        qttr_fields.append(extra)
 
         def new_name(*_):                        # never keep the value of another player
-            v[side + "_qttr"].set(known_qttr(v[side].get(), v["qttr_known"].get()))
+            free = v["match_type"].get() not in WITH_REPORT      # else load_qttr gets the ones of the match day
+            v[side + "_qttr"].set(known_qttr(v[side].get(), v["qttr_known"].get()) if free else "")
 
         def new_value(*_):
-            v["qttr_known"].set(remember_qttr(v[side].get(), v[side + "_qttr"].get(), v["qttr_known"].get()))
+            if v["match_type"].get() not in WITH_REPORT:
+                v["qttr_known"].set(remember_qttr(v[side].get(), v[side + "_qttr"].get(), v["qttr_known"].get()))
         v[side].trace_add("write", new_name)
         v[side + "_qttr"].trace_add("write", new_value)
     player_fields(0, "top")
@@ -1334,8 +1341,6 @@ def main() -> None:
         t = v["match_type"].get()
         league.grid_forget()
         other.grid_forget()
-        for x in qttr_fields:
-            x.grid_remove() if t in WITH_REPORT else x.grid()
         if t in WITH_REPORT:
             league.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(6, 0))
             source_lbl.configure(text="Verband:" if t == "stc" else "Liga (click-tt):")
@@ -1396,6 +1401,9 @@ def main() -> None:
             top, bottom = bottom, top
             scores = [(a, h) for h, a in scores]
         old, new = (v["top"].get(), v["bottom"].get()), (top, bottom)
+        event = f"{rep.home_team} - {rep.away_team}".strip(" -")
+        same = set(old) == set(new) and (v["event"].get(), v["game"].get()) == (event, m.label)
+        typed = free_qttr(current()) if same else {}         # loaded again or swapped
         if new == old[::-1]:                     # only swapped: server and points move along
             v["first_server"].set({"top": "bottom", "bottom": "top"}.get(v["first_server"].get(), ""))
             flipped = points.get("1.0", "end").strip().upper().translate(str.maketrans("TB", "BT"))
@@ -1411,8 +1419,47 @@ def main() -> None:
         v["top"].set(top)
         v["bottom"].set(bottom)
         v["set_scores"].set(", ".join(f"{a}:{b}" for a, b in scores))
-        v["event"].set(f"{rep.home_team} - {rep.away_team}".strip(" -"))
+        v["event"].set(event)
         v["game"].set(m.label)
+        show_qttr(typed)
+        load_qttr(rep, m.home + m.away)
+
+    def show_qttr(values: dict):
+        """values by name_key; what is in the fields stays."""
+        values = {**values, **free_qttr(current())}
+        for side in ("top", "bottom"):
+            text = qttr_text(v[side].get(), values)
+            if text != v[side + "_qttr"].get():
+                v[side + "_qttr"].set(text)
+
+    def match_qttr(rep, names: list) -> dict:
+        """As report.qttr_at_match, but asks the site only once for each match. Takes some seconds."""
+        key = (rep.url, tuple(sorted(names)))
+        if key not in state["qttr"]:
+            found = report.qttr_at_match(rep, names)
+            if not all(val for val, _ in found.values()):
+                return found                                  # maybe the next time
+            state["qttr"][key] = found
+        return state["qttr"][key]
+
+    def load_qttr(rep, names: list):
+        if (rep.url, tuple(sorted(names))) not in state["qttr"]:
+            log("QTTR-Werte werden geladen …")
+
+        def work():
+            try:
+                found, err = match_qttr(rep, names), ""
+            except Exception as e:  # noqa: BLE001
+                found, err = {}, f"QTTR-Werte nicht geladen: {e}"
+
+            def show():
+                if set(split_names(v["top"].get()) + split_names(v["bottom"].get())) != set(names):
+                    return                                    # another match was chosen meanwhile
+                show_qttr({name_key(n): val for n, (val, _) in found.items() if val})
+                log(err or "QTTR: " + ", ".join(f"{n} {val} ({QTTR_KINDS.get(kind, kind)})" if val else f"{n} nicht gefunden, bitte eintragen"
+                                                for n, (val, kind) in found.items()))
+            q.put(("call", show))
+        threading.Thread(target=work, daemon=True).start()
 
     match_box.bind("<<ComboboxSelected>>", apply_match)
 
@@ -2031,7 +2078,10 @@ def main() -> None:
         body.pack(fill="both", expand=True)
         body.columnconfigure(1, weight=1)
         names = m.home + m.away if m else []
-        values = {n: tk.StringVar() for n in names}
+        have = free_qttr(current())                          # of the main window
+        if m and (v["game"].get(), v["event"].get()) != (m.label, f"{rep.home_team} - {rep.away_team}".strip(" -")):
+            have = {}
+        values = {n: tk.StringVar(value=str(have.get(name_key(n), ""))) for n in names}
         kinds: dict = {}
         if m:
             ttk.Label(body, text="QTTR:").grid(row=0, column=0, sticky="nw")
@@ -2098,7 +2148,7 @@ def main() -> None:
 
         def work():
             try:
-                found = report.qttr_at_match(rep, names)
+                found = match_qttr(rep, names)
                 err = ""
             except Exception as e:  # noqa: BLE001
                 found, err = {}, f"QTTR-Werte nicht geladen: {e}"
@@ -2109,9 +2159,8 @@ def main() -> None:
                 for n, (val, kind) in found.items():
                     if val and not values[n].get():         # keep what was typed meanwhile
                         values[n].set(str(val))
-                        kinds[n].configure(text={report.EXACT: "gültig am Spieltag",
-                                                 report.LINEUP: "aus der Mannschaftsmeldung der Halbserie, etwas älter",
-                                                 report.TODAY: "heutiger Wert, bitte prüfen"}.get(kind, kind))
+                    if val and values[n].get() == str(val):
+                        kinds[n].configure(text=QTTR_KINDS.get(kind, kind))
                 missing = [n for n, (val, _) in found.items() if not val]
                 info.configure(text=err or ("Nicht gefunden: " + ", ".join(missing) if missing else
                                             "Werte von mytischtennis.de, hier änderbar."))

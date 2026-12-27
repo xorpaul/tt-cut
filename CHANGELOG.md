@@ -82,6 +82,7 @@ All notable changes to this project are documented in this file. The format is b
 - The scoreboard in the hall may show several sets in one video. Which rally is which point and who has the left number is worked out together with the rallies and the reported result; the review page asks when it stays unclear in the deciding set.
 - YouTube upload: the current speed in MB/s, and next to it a field to limit it (`youtube.py --limit`). The limit can be changed during the upload. Progress is shown twice a second instead of every 32 MB, the remaining time follows the current speed, and "Abbrechen" works at once.
 - GUI: date of the match for Firmenrunde, tournaments and free matches, proposed from the recording date in the first video; it is the last line of the YouTube description.
+- GUI: the QTTR values of league matches and the Sommer Team Cup are in the main window too, right after loading the report; the log says where they are from or why they are missing.
 - GUI: fields for the QTTR values next to the players for Firmenrunde, tournaments and free matches. They go into title, description and thumbnail (doubles: only the description) and are remembered for each player until the next day with new values.
 
 ### Changed
