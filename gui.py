@@ -26,6 +26,7 @@ import threading
 import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
@@ -65,6 +66,7 @@ DEFAULTS = {
     "report_match": "",
     "event": "",
     "game": "",
+    "played": "",                        # date of a match without a report
     "top": "",
     "bottom": "",
     "top_color": "#41ee15",
@@ -79,6 +81,9 @@ DEFAULTS = {
     "guess_points": False,
     "follow_ball": True,
     "scoreboard_pos": "tl",
+    "top_qttr": "",                      # doubles: "1646 / 1216"
+    "bottom_qttr": "",
+    "qttr_known": "{}",                  # typed before, see known_qttr
     "youtube_client": "",
     "youtube_limit": "",                 # MB/s, empty: no limit
     "logo": False,
@@ -140,26 +145,94 @@ def free_sides(cfg: dict) -> list[list[str]]:
     return sides
 
 
-def pair_text(sides: list[list[str]], short: bool) -> str:
-    return " - ".join("/".join(n.split()[-1] if short else n for n in side) for side in sides if side)
+def name_key(name: str) -> str:
+    """The same for "Andreas Paul" and "Paul, Andreas"."""
+    return " ".join(sorted(name.casefold().replace(",", " ").split()))
+
+
+def split_names(text: str) -> list[str]:
+    return [n.strip() for n in text.split("/") if n.strip()]
+
+
+def side_qttr(names: str, values: str) -> dict[str, int]:
+    """name_key -> QTTR for "A / B" and "1646 / 1216"; "/ 1216" is only the second one."""
+    return {name_key(n): int(q) for n, q in zip(split_names(names), (x.strip() for x in values.split("/")))
+            if re.fullmatch(r"[0-9]{3,4}", q)}
+
+
+def free_qttr(cfg: dict) -> dict[str, int]:
+    return {**side_qttr(cfg.get("top", ""), cfg.get("top_qttr", "")),
+            **side_qttr(cfg.get("bottom", ""), cfg.get("bottom_qttr", ""))}
+
+
+def known_qttr(names: str, store: str, today: date | None = None) -> str:
+    """What was typed for these players before, as text for the field. Only
+    until the next day with new QTTR values."""
+    import report
+    since = report.qttr_since(today or date.today()).isoformat()
+    try:
+        d = json.loads(store)
+        found = [str(d[k][0]) if k in d and d[k][1] == since else "" for k in map(name_key, split_names(names))]
+    except (ValueError, TypeError, LookupError):
+        return ""
+    return " / ".join(found) if any(found) else ""
+
+
+def remember_qttr(names: str, values: str, store: str, today: date | None = None) -> str:
+    """The store with the values of these players, without outdated ones."""
+    import report
+    since = report.qttr_since(today or date.today()).isoformat()
+    try:
+        d = {k: x for k, x in json.loads(store).items() if x[1] == since}
+    except (ValueError, TypeError, LookupError, AttributeError):
+        d = {}
+    for n in split_names(names):
+        d.pop(name_key(n), None)
+    d.update({k: [q, since] for k, q in side_qttr(names, values).items()})
+    return json.dumps(d, ensure_ascii=False)
+
+
+def recorded_on(video: str) -> str:
+    """"10.05.2026" from the video file, empty when it does not say: the date of
+    the file itself may be the one of a copy. Cameras often write their local
+    time as if it was UTC, so it is not converted."""
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=creation_time", "-of", "csv=p=0", video],
+                             capture_output=True, text=True, timeout=20, **NO_WINDOW).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    m = re.match(r"(\d{4})-(\d\d)-(\d\d)T", out.strip())
+    return f"{m[3]}.{m[2]}.{m[1]}" if m and int(m[1]) >= 2000 else ""       # 1904, 1970: clock not set
+
+
+def last_name(name: str) -> str:
+    return name.split(",")[0].strip() if "," in name else name.split()[-1]
+
+
+def pair_text(cfg: dict) -> str:
+    """"Imran (1710) - Schmidt (1609)"; doubles without QTTR, "Schneider/Horner - Paul/Meder", as on the channel."""
+    sides, qttr = free_sides(cfg), free_qttr(cfg)
+
+    def one(n: str) -> str:
+        q = qttr.get(name_key(n))
+        return last_name(n) + (f" ({q})" if q and max(map(len, sides)) == 1 else "")
+    return " - ".join("/".join(map(one, side)) for side in sides if side)
 
 
 def free_thumbnail_lines(cfg: dict) -> tuple[str, str, str]:
     """Top, middle and bottom line of the thumbnail of a match without a click-tt report."""
     event, game = cfg.get("event", "").strip(), cfg.get("game", "").strip()
-    return event or game, game if event else "", pair_text(free_sides(cfg), True)
+    return event or game, game if event else "", pair_text(cfg)
 
 
 def free_youtube_text(cfg: dict) -> tuple[str, str]:
-    """Title and description of the video of a match without a click-tt report;
-    only last names when the title gets too long for YouTube."""
-    sides = free_sides(cfg)
-
-    def title(short: bool) -> str:
-        return ", ".join(x for x in (title_for(cfg), pair_text(sides, short)) if x)
-    head = title(False) if len(title(False)) <= 100 else title(True)
-    lines = [*sides[0], *sides[1], cfg.get("event", "").strip(), cfg.get("game", "").strip()]
-    return head, "\n".join(x for x in lines if x)
+    """Title and description of the video of a match without a click-tt report, like
+    "Vereinsmeisterschaft Neureut: Finale Imran (1710) - Schmidt (1609)"; full names in the description."""
+    qttr = free_qttr(cfg)
+    sides = [" / ".join(n + (f" (QTTR {qttr[name_key(n)]})" if name_key(n) in qttr else "") for n in side)
+             for side in free_sides(cfg)]
+    lines = [*sides, cfg.get("event", "").strip(), cfg.get("game", "").strip(), cfg.get("played", "").strip()]
+    return " ".join(x for x in (title_for(cfg), pair_text(cfg)) if x), "\n".join(x for x in lines if x)
 
 
 def plays_in(pair: str, name: str) -> bool:
@@ -864,7 +937,7 @@ def load_settings() -> dict:
 
 
 # what belongs to one match and is kept next to its videos
-GAME_KEYS = ("match_type", "report_url", "report_match", "event", "game", "top", "bottom", "top_color", "bottom_color",
+GAME_KEYS = ("match_type", "report_url", "report_match", "event", "game", "played", "top", "bottom", "top_qttr", "bottom_qttr", "top_color", "bottom_color",
              "auto_colors", "set_scores", "first_server", "best_of", "points", "warmth", "tint")
 
 
@@ -882,6 +955,18 @@ def save_game(cfg: dict, swap: bool = False) -> None:
         d = {k: cfg[k] for k in GAME_KEYS}
         d.update(swap=swap, videos=[Path(x).name for x in cfg["videos"]])
         game_path(video).write_text(json.dumps(d, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def save_game_details(cfg: dict) -> None:
+    """Date and QTTR values typed after cutting: into the details kept before, when they are of this match."""
+    for video in cfg["videos"]:
+        try:
+            d = json.loads(game_path(video).read_text(encoding="utf-8"))
+            new = {k: cfg[k] for k in ("played", "top_qttr", "bottom_qttr")}
+            if all(d[k] == cfg[k] for k in ("event", "game", "top", "bottom")) and any(d.get(k, "") != x for k, x in new.items()):
+                game_path(video).write_text(json.dumps({**d, **new}, indent=2, ensure_ascii=False), encoding="utf-8")
+        except (OSError, ValueError, TypeError, LookupError):
+            continue
 
 
 def load_game(videos: list[str]) -> dict | None:
@@ -1032,6 +1117,8 @@ def main() -> None:
         for f in files:
             videos.insert("end", f)
         game = load_game(list(files))
+        if first and files:
+            v["played"].set("")                               # never the one of the last match
         if first and game:
             show_game(game)
             missing = [n for n in game["videos"] if n not in {Path(f).name for f in files}]
@@ -1045,6 +1132,23 @@ def main() -> None:
                 "entfernen und diese dann neu hinzufügen.")
         if files and (first or not v["output"].get()):        # a new match never keeps the output of the last one
             v["output"].set(str(Path(files[0]).with_name("schnitt.mp4")))
+        propose_date()
+
+    def propose_date():
+        """The day of the recording, unless there is a date already."""
+        vids = list(videos.get(0, "end"))
+        if not vids or v["played"].get().strip():
+            return
+        use_ffmpeg_dir(v["ffmpeg_dir"].get())
+
+        def work():
+            day = recorded_on(vids[0])
+
+            def show():
+                if day and not v["played"].get().strip() and vids[0] in videos.get(0, "end"):
+                    v["played"].set(day)
+            q.put(("call", show))
+        threading.Thread(target=work, daemon=True).start()
 
     def show_game(game: dict):
         state.update(report=None, matches=[], pick=None)      # the report of the last match
@@ -1169,6 +1273,8 @@ def main() -> None:
     ttk.Entry(other, textvariable=v["event"]).grid(row=0, column=1, sticky="ew", padx=4)
     ttk.Label(other, text="Runde / Spiel:").grid(row=1, column=0, sticky="w")
     ttk.Entry(other, textvariable=v["game"]).grid(row=1, column=1, sticky="ew", padx=4)
+    ttk.Label(other, text="Datum:").grid(row=2, column=0, sticky="w")
+    ttk.Entry(other, textvariable=v["played"], width=12).grid(row=2, column=1, sticky="w", padx=4)
     ttk.Button(other, text="YouTube…", command=lambda: youtube_window()).grid(row=1, column=2, sticky="ew")
     ttk.Button(other, text="Vorschaubild…", command=lambda: youtube_window(True)).grid(row=0, column=2, sticky="ew")
     other.columnconfigure(1, weight=1)
@@ -1176,9 +1282,29 @@ def main() -> None:
     common = ttk.Frame(fm)
     common.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(6, 0))
     ttk.Label(common, text="Spieler oben:").grid(row=0, column=0, sticky="w")
-    ttk.Entry(common, textvariable=v["top"]).grid(row=0, column=1, sticky="ew", padx=4)
     ttk.Label(common, text="Spieler unten:").grid(row=1, column=0, sticky="w")
-    ttk.Entry(common, textvariable=v["bottom"]).grid(row=1, column=1, sticky="ew", padx=4)
+    qttr_fields = []
+
+    def player_fields(row: int, side: str):
+        box = ttk.Frame(common)
+        box.grid(row=row, column=1, sticky="ew", padx=4)
+        box.columnconfigure(0, weight=1)
+        ttk.Entry(box, textvariable=v[side]).grid(row=0, column=0, sticky="ew")
+        extra = ttk.Frame(box)                   # the reports have the values themselves, see show_type
+        extra.grid(row=0, column=1)
+        ttk.Label(extra, text="QTTR:").pack(side="left", padx=(8, 4))
+        ttk.Entry(extra, textvariable=v[side + "_qttr"], width=11).pack(side="left")
+        qttr_fields.append(extra)
+
+        def new_name(*_):                        # never keep the value of another player
+            v[side + "_qttr"].set(known_qttr(v[side].get(), v["qttr_known"].get()))
+
+        def new_value(*_):
+            v["qttr_known"].set(remember_qttr(v[side].get(), v[side + "_qttr"].get(), v["qttr_known"].get()))
+        v[side].trace_add("write", new_name)
+        v[side + "_qttr"].trace_add("write", new_value)
+    player_fields(0, "top")
+    player_fields(1, "bottom")
 
     def color_button(row: int, key: str, who: str):
         def choose():
@@ -1208,6 +1334,8 @@ def main() -> None:
         t = v["match_type"].get()
         league.grid_forget()
         other.grid_forget()
+        for x in qttr_fields:
+            x.grid_remove() if t in WITH_REPORT else x.grid()
         if t in WITH_REPORT:
             league.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(6, 0))
             source_lbl.configure(text="Verband:" if t == "stc" else "Liga (click-tt):")
@@ -1914,7 +2042,7 @@ def main() -> None:
             ttk.Label(ratings, text=n).grid(row=r, column=1, sticky="w", padx=6)
             kinds[n] = ttk.Label(ratings, text="", style="Muted.TLabel")
             kinds[n].grid(row=r, column=2, sticky="w", padx=6)
-        info = ttk.Label(body, text="QTTR-Werte werden geladen …" if m else "Titel und Beschreibung sind hier änderbar.", style="Muted.TLabel")
+        info = ttk.Label(body, text="QTTR-Werte werden geladen …" if m else "Titel und Beschreibung sind hier änderbar. QTTR und Datum: im Hauptfenster beim Spiel.", style="Muted.TLabel")
         info.grid(row=1, column=1, sticky="w", padx=4, pady=(2, 8))
         ttk.Label(body, text="Titel:").grid(row=2, column=0, sticky="w")
         title = tk.StringVar()
@@ -1959,8 +2087,13 @@ def main() -> None:
             desc.insert("1.0", d)
             b1.configure(text="Kopieren")
             b2.configure(text="Kopieren")
+            if not m:
+                save_game_details(current())
         for x in values.values():
             x.trace_add("write", fill)
+        if not m:                                            # typed in the main window while this one is open
+            typed = [(v[k], v[k].trace_add("write", fill)) for k in ("played", "top_qttr", "bottom_qttr")]
+            body.bind("<Destroy>", lambda e: [x.trace_remove("write", t) for x, t in typed] if e.widget is body else None)
         fill()
 
         def work():
@@ -3167,6 +3300,7 @@ def main() -> None:
     root.geometry(f"{width}x{height}+{x + (w - width) // 2 - 8}+{y + max(0, (h - 40 - height) // 2)}")
     root.protocol("WM_DELETE_WINDOW", on_close)
     root.after(100, poll)
+    propose_date()
     if not SETTINGS.exists():
         gpu_detect()
     root.mainloop()

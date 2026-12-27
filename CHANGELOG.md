@@ -81,9 +81,12 @@ All notable changes to this project are documented in this file. The format is b
 - YouTube: "Nur Vorschaubild setzen…" (`youtube.py --set-thumbnail LINK`) sets the thumbnail of a video that is on YouTube already, without uploading it again.
 - The scoreboard in the hall may show several sets in one video. Which rally is which point and who has the left number is worked out together with the rallies and the reported result; the review page asks when it stays unclear in the deciding set.
 - YouTube upload: the current speed in MB/s, and next to it a field to limit it (`youtube.py --limit`). The limit can be changed during the upload. Progress is shown twice a second instead of every 32 MB, the remaining time follows the current speed, and "Abbrechen" works at once.
+- GUI: date of the match for Firmenrunde, tournaments and free matches, proposed from the recording date in the first video; it is the last line of the YouTube description.
+- GUI: fields for the QTTR values next to the players for Firmenrunde, tournaments and free matches. They go into title, description and thumbnail (doubles: only the description) and are remembered for each player until the next day with new values.
 
 ### Changed
 
+- YouTube title of matches without a report in the style of the channel: "Vereinsmeisterschaft Neureut: Finale Imran (1710) - Schmidt (1609)", last names only; the players of a doubles pair share one line in the description.
 - Reading a scoreboard is about six times as fast.
 - GUI: the output file is reset to `schnitt.mp4` in the folder of the first video whenever videos are added to an empty list, and the file chooser opens in the folder of the videos. It is no longer kept with the details of the match.
 - Score without a scoreboard: the sets are divided by the changes of ends also when the last sets are in another video, and the camera may stand at the other end of the table there. Before, the names were swapped in such a video.
