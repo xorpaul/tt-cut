@@ -2,6 +2,7 @@
 """Upload a finished video to YouTube as a private video.
 
     python youtube.py VIDEO --client client_secret.json --title "..." --description-file text.txt
+    python youtube.py --set-thumbnail LINK --thumbnail picture.jpg --client client_secret.json    (a video that is there already)
 
 Needs an OAuth client of type "Desktop app" from a Google Cloud project of
 your own with the YouTube Data API v3 switched on (see README). The first
@@ -16,6 +17,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -30,7 +32,7 @@ SCOPE = "https://www.googleapis.com/auth/youtube.upload"
 SCOPE_PLAYLISTS = "https://www.googleapis.com/auth/youtube"         # there is no smaller one to add to a playlist
 API = "https://www.googleapis.com/youtube/v3/"
 UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status"
-THUMBNAIL_URL = "https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId="
+THUMBNAIL_URL = "https://www.googleapis.com/upload/youtube/v3/thumbnails/set?uploadType=media&videoId="
 CHUNK = 32 * 1024 * 1024        # must be a multiple of 256 KiB
 CATEGORY_SPORTS = "17"
 TAGS = ["table tennis", "tischtennis"]
@@ -233,18 +235,50 @@ def upload(video: Path, title: str, description: str, client: dict, on_progress=
                     time.sleep(0.2)
 
 
-def set_thumbnail(video_id: str, picture: bytes, client: dict, cancelled=lambda: False) -> None:
+def video_id(text: str) -> str:
+    """The id of a video from its address on YouTube or in YouTube Studio, or the id itself."""
+    text = text.strip()
+    found = re.search(r"(?:youtu\.be/|[?&]v=|/video/|/shorts/|/live/|/embed/)([\w-]{11})(?![\w-])", text) or re.fullmatch(r"([\w-]{11})", text)
+    if not found:
+        raise RuntimeError("Das ist kein Link zu einem YouTube-Video")
+    return found.group(1)
+
+
+THUMBNAIL_HELP = {401: "die Anmeldung gilt nicht mehr, bitte noch einmal versuchen",
+                  403: "YouTube erlaubt eigene Vorschaubilder nur bestätigten Kanälen (youtube.com/verify), und das Video muss zum "
+                       "angemeldeten Kanal gehören",
+                  404: "YouTube kennt das Video (noch) nicht",
+                  429: "zu viele Vorschaubilder in kurzer Zeit, bitte später noch einmal versuchen"}
+
+
+def set_thumbnail(video_id: str, picture: bytes, client: dict, cancelled=lambda: False, waits=(5, 15, 40)) -> None:
     """Set a JPEG or PNG as thumbnail of an uploaded video. YouTube allows it
-    only for channels with a confirmed phone number."""
-    try:
-        ses = Session(client, cancelled=cancelled)
-        kind = "image/png" if picture.startswith(b"\x89PNG") else "image/jpeg"
-        with urllib.request.urlopen(urllib.request.Request(
-                THUMBNAIL_URL + urllib.parse.quote(video_id), data=picture, method="POST",
-                headers={"Authorization": f"Bearer {ses.access()}", "Content-Type": kind}), timeout=120) as r:
-            r.read()
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(_error_text(e)) from None
+    only for confirmed channels. Right after the upload the video may not be
+    known everywhere yet: what may be better a little later is tried again."""
+    kind = "image/png" if picture.startswith(b"\x89PNG") else "image/jpeg"
+    ses = Session(client, cancelled=cancelled)
+    for wait in (*waits, None):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(
+                    THUMBNAIL_URL + urllib.parse.quote(video_id), data=picture, method="POST",
+                    headers={"Authorization": f"Bearer {ses.access()}", "Content-Type": kind}), timeout=120) as r:
+                answer = json.loads(r.read() or b"{}")
+            if answer.get("items"):
+                return
+            error = "YouTube hat das Bild nicht bestätigt"
+        except urllib.error.HTTPError as e:
+            error = _error_text(e) + (f" ({THUMBNAIL_HELP[e.code]})" if e.code in THUMBNAIL_HELP else "")
+            if e.code != 404 and e.code < 500:           # will not get better by waiting
+                raise RuntimeError(error) from None
+        except (OSError, ValueError) as e:
+            error = f"Verbindung gestört: {e}"
+        if wait is None:
+            raise RuntimeError(error)
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            if cancelled():
+                raise Cancelled
+            time.sleep(0.2)
 
 
 def _api(ses: Session, path: str, body: dict | None = None) -> dict:
@@ -279,14 +313,27 @@ def studio_url(video_id: str) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Upload a video to YouTube as a private video")
-    ap.add_argument("video", type=Path)
+    ap.add_argument("video", type=Path, nargs="?")
     ap.add_argument("--client", type=Path, required=True, help="client_secret.json of your Google Cloud project")
-    ap.add_argument("--title", required=True)
+    ap.add_argument("--title")
     ap.add_argument("--description-file", type=Path)
     ap.add_argument("--thumbnail", type=Path, help="JPEG or PNG, 1280x720")
+    ap.add_argument("--set-thumbnail", metavar="LINK", help="only set --thumbnail for this video on YouTube (its address or id)")
     a = ap.parse_args()
+    if a.set_thumbnail and not a.thumbnail:
+        ap.error("--set-thumbnail needs --thumbnail")
+    if not a.set_thumbnail and not (a.video and a.title):
+        ap.error("VIDEO and --title are needed for an upload")
     if a.thumbnail and not a.thumbnail.is_file():
         sys.exit(f"{a.thumbnail} not found")
+    if a.set_thumbnail:
+        try:
+            vid = video_id(a.set_thumbnail)
+            set_thumbnail(vid, a.thumbnail.read_bytes(), load_client(a.client))
+        except (RuntimeError, OSError) as e:
+            sys.exit(f"Vorschaubild nicht gesetzt: {e}")
+        print("Vorschaubild gesetzt: " + studio_url(vid))
+        return
     text = a.description_file.read_text(encoding="utf-8") if a.description_file else ""
     try:
         vid = upload(a.video, a.title, text, load_client(a.client),
@@ -296,6 +343,7 @@ def main() -> None:
     if a.thumbnail:
         try:
             set_thumbnail(vid, a.thumbnail.read_bytes(), load_client(a.client))
+            print("\nVorschaubild gesetzt", file=sys.stderr)
         except (RuntimeError, OSError) as e:             # the video is there all the same
             print(f"\nVorschaubild nicht gesetzt: {e}", file=sys.stderr)
     print("\n" + studio_url(vid))

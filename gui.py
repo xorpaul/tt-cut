@@ -1988,7 +1988,7 @@ def main() -> None:
             threading.Thread(target=work, daemon=True).start()
 
         # upload
-        up = {"stop": False, "busy": False}
+        up = {"stop": False, "busy": False, "link": ""}
         fu = ttk.LabelFrame(body, text="Auf YouTube hochladen (privat, veröffentlichen in YouTube Studio)", padding=6)
         fu.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         fu.columnconfigure(1, weight=1)
@@ -2010,8 +2010,12 @@ def main() -> None:
             parent=win, title="client_secret….json aus der Google Cloud Console", filetypes=[("JSON", "*.json")])
             or v["youtube_client"].get())).grid(row=1, column=2)
         picture = tk.StringVar()                             # empty: YouTube takes a frame itself
-        if file.get().strip() and thumbnail_path(file.get().strip()).is_file():
-            picture.set(str(thumbnail_path(file.get().strip())))
+        own = list(videos.get(0, "end"))                     # saved with "Vorschaubild…" in the main window: under any name, or the suggested one
+        for made in (state.get("thumbnail", {}).get(tuple(own)), thumbnail_path(file.get().strip()) if file.get().strip() else None,
+                     thumbnail_path(own[0]) if own else None):
+            if made and made.is_file():
+                picture.set(str(made))
+                break
         ttk.Label(fu, text="Vorschaubild:").grid(row=2, column=0, sticky="w")
         ttk.Entry(fu, textvariable=picture).grid(row=2, column=1, sticky="ew", padx=4)
         ttk.Button(fu, text="…", width=3, command=lambda: picture.set(filedialog.askopenfilename(
@@ -2073,6 +2077,56 @@ def main() -> None:
         bar.grid(row=4, column=1, columnspan=3, sticky="ew", padx=4, pady=(6, 0))
         up_lbl = ttk.Label(fu, text="Einrichtung der Zugangsdatei: siehe README, „YouTube“")
         up_lbl.grid(row=5, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        pic_btn = ttk.Button(fu, text="Nur Vorschaubild setzen…", command=lambda: only_thumbnail())
+        pic_btn.grid(row=6, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
+        def only_thumbnail():
+            """For a video that is on YouTube already, so that it need not be uploaded again."""
+            import youtube
+            from tkinter import simpledialog
+            if up["busy"]:
+                return
+            try:
+                image = Path(picture.get().strip() or "?").read_bytes()
+            except OSError:
+                messagebox.showinfo("Vorschaubild", "Bitte zuerst oben ein Vorschaubild erstellen oder auswählen.", parent=win)
+                return
+            link = simpledialog.askstring("Vorschaubild", "Link zum Video auf YouTube oder in YouTube Studio:",
+                                          initialvalue=up["link"], parent=win)
+            if not link:
+                return
+            try:
+                vid = youtube.video_id(link)
+                client = youtube.load_client(Path(v["youtube_client"].get()))
+            except RuntimeError as e:
+                messagebox.showerror("Vorschaubild", str(e), parent=win)
+                return
+            up["stop"] = False
+            before = str(up_btn.cget("state"))               # disabled when already uploaded
+            for b in (up_btn, pic_btn, list_btn):
+                b.configure(state="disabled")
+            up_lbl.configure(text="Vorschaubild wird gesetzt …")
+
+            def send():
+                error = ""
+                try:
+                    youtube.set_thumbnail(vid, image, client, lambda: up["stop"])
+                except youtube.Cancelled:
+                    return                                   # the window was closed
+                except Exception as e:  # noqa: BLE001
+                    error = str(e)
+                q.put(("line", f"Vorschaubild nicht gesetzt: {error}" if error else "Vorschaubild gesetzt: " + youtube.studio_url(vid)))
+
+                def finish():
+                    for b, was in ((up_btn, before), (pic_btn, "normal"), (list_btn, "normal")):
+                        b.configure(state=was)
+                    up_lbl.configure(text="Vorschaubild nicht gesetzt." if error else "Vorschaubild gesetzt.")
+                    if error:
+                        messagebox.showwarning("Vorschaubild", f"YouTube hat das Vorschaubild nicht angenommen.\n\n{error}", parent=win)
+                    else:
+                        webbrowser.open(youtube.studio_url(vid))
+                post(finish)
+            threading.Thread(target=send, daemon=True).start()
 
         file.trace_add("write", lambda *_: None if up["busy"] else up_btn.configure(state="normal"))
 
@@ -2130,7 +2184,7 @@ def main() -> None:
                     return
             target = lists[list_box.current() - 1] if list_box.current() > 0 else None
             if not messagebox.askyesno("Hochladen", f"{path.name} ({path.stat().st_size / 1e9:.1f} GB) als privates "
-                                       f"Video {'mit' if image else 'ohne'} Vorschaubild hochladen?\n\n{head}"
+                                       f"Video {'mit Vorschaubild' if image else 'OHNE Vorschaubild (das Feld ist leer)'} hochladen?\n\n{head}"
                                        + (f"\n\nPlaylist: {target[1]}" if target else ""), parent=win):
                 return
             save_settings(current())
@@ -2152,15 +2206,17 @@ def main() -> None:
                 post(show)
 
             def send():
-                vid = None
+                vid, no_picture = None, ""
                 try:
                     vid = youtube.upload(path, head, text, client, progress, lambda: up["stop"])
                     msg = "Hochgeladen, privat: " + youtube.studio_url(vid)
                     if image:
                         try:
                             youtube.set_thumbnail(vid, image, client, lambda: up["stop"])
+                            msg += "\nVorschaubild gesetzt"
                         except Exception as e:  # noqa: BLE001 - the video is there all the same
-                            msg += f"\nVorschaubild nicht gesetzt, bitte in YouTube Studio wählen: {e}"
+                            no_picture = str(e) or "abgebrochen"
+                            msg += f"\nVorschaubild nicht gesetzt: {no_picture}"
                     if target:
                         try:
                             youtube.add_to_playlist(vid, target[0], client, lambda: up["stop"])
@@ -2182,7 +2238,12 @@ def main() -> None:
                         bar.configure(value=1000)
                         paint_bars(True, bar)
                         up_btn.configure(state="disabled")          # not twice
-                        webbrowser.open(youtube.studio_url(vid))
+                        up["link"] = youtube.studio_url(vid)
+                        webbrowser.open(up["link"])
+                        if no_picture:
+                            messagebox.showwarning("Vorschaubild", "Das Video ist hochgeladen, aber YouTube hat das Vorschaubild nicht "
+                                                   f"angenommen.\n\n{no_picture}\n\nNoch einmal versuchen: „Nur Vorschaubild setzen…“, "
+                                                   "das Video muss nicht neu hochgeladen werden.", parent=win)
                 post(finish)
             threading.Thread(target=send, daemon=True).start()
 
@@ -2431,6 +2492,8 @@ def main() -> None:
                 return
             if picture is not None:
                 picture.set(str(target))
+            else:                                        # for the YouTube window, as long as it is the same match
+                state["thumbnail"] = {tuple(videos.get(0, "end")): target}
             log(f"Vorschaubild: {target}")
             win.destroy()
 
