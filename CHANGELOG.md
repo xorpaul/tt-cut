@@ -78,10 +78,12 @@ All notable changes to this project are documented in this file. The format is b
 - YouTube upload: the video can be added to a playlist of the channel. The wider permission this needs is only asked for when the playlists are loaded for the first time.
 - `testen.md`: how the score, the ball and the models are tested on whole matches.
 - Match type "Sommer Team Cup" in the GUI: "Runde durchsuchen…" finds the matches of a player in the groups of an association on mytischtennis.de and takes over report, game, names and set scores; also title, description and QTTR for YouTube. `report.py` reads these reports too. The site allows 360 requests in 30 minutes, so the search loads as little as possible, keeps what it has and says when it can go on.
+- YouTube: "Nur Vorschaubild setzen…" (`youtube.py --set-thumbnail LINK`) sets the thumbnail of a video that is on YouTube already, without uploading it again.
 - The scoreboard in the hall may show several sets in one video. Which rally is which point and who has the left number is worked out together with the rallies and the reported result; the review page asks when it stays unclear in the deciding set.
 
 ### Changed
 
+- Reading a scoreboard is about six times as fast.
 - GUI: the output file is reset to `schnitt.mp4` in the folder of the first video whenever videos are added to an empty list, and the file chooser opens in the folder of the videos. It is no longer kept with the details of the match.
 - Score without a scoreboard: the sets are divided by the changes of ends also when the last sets are in another video, and the camera may stand at the other end of the table there. Before, the names were swapped in such a video.
 - Review: the browser plays the original video at once. A small copy is made only with the button "Kleine Kopie erstellen", for videos the browser cannot play, and in the background to read a scoreboard.
@@ -95,6 +97,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Scoreboard in the hall: a mark around the whole board instead of only the numbers was read wrongly and not noticed, because a wrong reading was good enough to stop the search for the numbers. Now the numbers are always searched in and around the mark, and a place that does not look like digits is refused. Boards read before are read again when "Schnitt prüfen…" is opened.
+- A point can no longer be decided against the scoreboard: the board counts more than winners set with `G`, `1` or `2` and more than scores that were only seen. The contradicting entry is listed, and only a score typed with `+` and `−` corrects the board. When the board was hidden while both players scored, only the order of these points is left to the estimate.
+- When cutting, a scoreboard that was read but does not fit the rallies, or was read by an older version, is named in the log. Before, it was left out without a word.
+- YouTube: whether the thumbnail was set is said in the window and in the log, a refusal opens a message with the reason. Errors that pass (the new video is not known yet, server errors) are tried again. The question before the upload says when there is no thumbnail. A thumbnail saved with the button in the main window is now taken over into the YouTube window; before, its field stayed empty there and the video went up without it.
 - Review: a score typed in or confirmed for a rally that was deleted later was given to the rally before it and shifted the points of the set. Now it counts as the score before the next rally.
 - `segments --expect` crashed.
 - `from-edit` could not read the burnt-in scoreboard of 1080p videos (odd crop size).

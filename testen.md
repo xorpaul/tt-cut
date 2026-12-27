@@ -66,6 +66,9 @@ Daraus:
 
 - Vor der Änderung den alten Stand sichern (`git archive HEAD | tar -x -C ORDNER`) und dieselben Tests gegen beide laufen lassen.
 - Nach Änderungen an `plans_from_guess`, `split_sets` oder der Satzeinteilung prüfen: Jeder gezählte Ballwechsel, der im Schnitt ist, liegt in einem Clip seines Satzes, kein Clip fehlt oder ist doppelt. Wichtig sind Spiele, bei denen Pausen und Seitenwechsel verschieden einteilen, vor allem mit **gleicher Zahl** von Sätzen.
+- Anzeigetafel (`board.py`): nicht nur mit genau markierten Ziffern prüfen, sondern auch mit einem Rahmen um die ganze Tafel, so wie Benutzer sie markieren. Dazu Gegenproben ohne lesbare Tafel, die verworfen werden müssen. Eine Lesung, die „irgendwie geht“, ist gefährlicher als keine.
+- Rangfolge beim Spielstand (`points.py`): getippter Stand vor Tafel, Tafel vor gesetztem Gewinner, gesehene Stände zählen neben einer Tafel nicht. Alle vier Fälle durchspielen, auch einen getippten Stand, der mehreren Ständen der Tafel widerspricht.
+- Hochladen (`youtube.py`): gegen einen eigenen kleinen Server auf `127.0.0.1` testen, der Fehler wie 403, 404 und 503 liefert, nie gegen einen echten Kanal.
 - Für die Oberfläche reicht das nicht: GUI und „Schnitt prüfen…“ selbst öffnen.
 
 ## Umgebung
