@@ -76,6 +76,9 @@ All notable changes to this project are documented in this file. The format is b
 - White balance for the burnt-in video: sliders "Wärme" and "Tönung" in the preview, or a click on something white or grey (`--warmth`, `--tint`). It is kept with the details of the match.
 - `thumbnail.py` and "Erstellen…" in the YouTube window: thumbnail in the style of the channel from a frame of the original videos, with event or teams, round and players with QTTR. The frames around the serve of every rally are offered to choose from; texts can be changed, the picture can be enlarged and moved with the mouse, and areas such as a scoreboard can be made unreadable. It is set with the upload (`youtube.py --thumbnail`). "Vorschaubild…" in the main window only makes the picture and saves it, for videos that are on YouTube already.
 - YouTube upload: the video can be added to a playlist of the channel. The wider permission this needs is only asked for when the playlists are loaded for the first time.
+- `testen.md`: how the score, the ball and the models are tested on whole matches.
+- Match type "Sommer Team Cup" in the GUI: "Runde durchsuchen…" finds the matches of a player in the groups of an association on mytischtennis.de and takes over report, game, names and set scores; also title, description and QTTR for YouTube. `report.py` reads these reports too. The site allows 360 requests in 30 minutes, so the search loads as little as possible, keeps what it has and says when it can go on.
+- The scoreboard in the hall may show several sets in one video. Which rally is which point and who has the left number is worked out together with the rallies and the reported result; the review page asks when it stays unclear in the deciding set.
 
 ### Changed
 
@@ -96,3 +99,6 @@ All notable changes to this project are documented in this file. The format is b
 - `segments --expect` crashed.
 - `from-edit` could not read the burnt-in scoreboard of 1080p videos (odd crop size).
 - An analysis without decoded frames stops with a message instead of a traceback.
+- Scoreboard burn-in with estimated points: when the changes of ends divided the match into as many sets as the pauses but at other places, chapters began at the wrong set, the first rally of a set showed the old score or the wrong number of sets won, and the log said for most rallies that they are missing in the cut.
+- Review page: a scoreboard that was read for a video with several sets switched the estimated score and its buttons off, although it had been read as one single set, and listed dozens of places with "vielleicht fehlt hier ein Ballwechsel". A board that does not fit the rallies no longer counts and no longer asks to be marked again.
+- League browser: when mytischtennis.de took no more requests, the matches not loaded yet stayed empty for a day.
