@@ -34,12 +34,73 @@ API = "https://www.googleapis.com/youtube/v3/"
 UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status"
 THUMBNAIL_URL = "https://www.googleapis.com/upload/youtube/v3/thumbnails/set?uploadType=media&videoId="
 CHUNK = 32 * 1024 * 1024        # must be a multiple of 256 KiB
+PIECE = 16 * 1024               # handed to the connection at once, in between comes the speed limit
 CATEGORY_SPORTS = "17"
 TAGS = ["table tennis", "tischtennis"]
 
 
 class Cancelled(Exception):
     pass
+
+
+def parse_limit(text: str) -> float:
+    """"2,5" or "2.5" MB/s as bytes per second; empty is 0, no limit."""
+    text = text.strip().replace(",", ".")
+    if not text:
+        return 0.0
+    if not re.fullmatch(r"\d*\.?\d+|\d+\.", text) or float(text) < 0.01:
+        raise ValueError("Limit: eine Zahl in MB/s ab 0,01, z. B. 2,5, oder leer für unbegrenzt")
+    return float(text) * 1e6
+
+
+class Speed:
+    """Bytes per second over the last seconds."""
+
+    def __init__(self, window: float = 5.0):
+        self.window, self.samples = window, []
+
+    def add(self, count: int, at: float) -> None:
+        """count: all bytes sent so far, also those that had to be sent again."""
+        self.samples.append((at, count))
+        while len(self.samples) > 2 and self.samples[1][0] <= at - self.window:
+            self.samples.pop(0)
+
+    def value(self, now: float) -> float:
+        """0 when nothing was sent during the last seconds."""
+        if len(self.samples) < 2 or now - self.samples[-1][0] > self.window:
+            return 0.0
+        (t0, n0), (t1, n1) = self.samples[0], self.samples[-1]
+        return (n1 - n0) / (t1 - t0) if t1 > t0 else 0.0
+
+
+class _Sender:
+    """Hands out the data in pieces, not faster than limit() bytes per second (0: no limit)."""
+
+    def __init__(self, limit, cancelled, report):
+        self.limit, self.cancelled, self.report = limit, cancelled, report
+        self.count = 0                      # all bytes handed out
+        self.due = self.told = 0.0
+
+    def pieces(self, data: bytes, start: int):
+        view = memoryview(data)
+        for i in range(0, len(view), PIECE):
+            piece = view[i:i + PIECE]
+            while True:                     # the limit may change while waiting
+                if self.cancelled():
+                    raise Cancelled
+                now, limit = time.monotonic(), self.limit()
+                # a little may be caught up, sleeping is not exact on Windows
+                ready = max(self.due, now - 0.25) + len(piece) / limit if limit > 0 else now
+                if ready <= now:
+                    break
+                time.sleep(min(0.1, ready - now))
+            self.due = ready
+            yield piece
+            self.count += len(piece)
+            now = time.monotonic()
+            if now - self.told >= 0.5:
+                self.told = now
+                self.report(start + i + len(piece), self.count)
 
 
 def load_client(path: Path) -> dict:
@@ -173,8 +234,10 @@ def _received(headers) -> int:
 
 
 def upload(video: Path, title: str, description: str, client: dict, on_progress=None,
-           cancelled=lambda: False, privacy: str = "private", retry_wait: float = 5.0) -> str:
-    """Resumable upload; returns the video id. on_progress(sent, total)."""
+           cancelled=lambda: False, privacy: str = "private", retry_wait: float = 5.0,
+           limit=lambda: 0.0) -> str:
+    """Resumable upload; returns the video id. on_progress(sent, total, count) about twice a second, count
+    includes what was sent again. limit(): bytes per second, 0 for no limit; may change during the upload."""
     title = title.strip()
     if not 0 < len(title) <= 100 or set("<>") & set(title + description):
         raise RuntimeError("Titel: 1 bis 100 Zeichen; < und > sind bei YouTube weder im Titel noch in der Beschreibung erlaubt")
@@ -191,10 +254,16 @@ def upload(video: Path, title: str, description: str, client: dict, on_progress=
     except urllib.error.HTTPError as e:
         raise RuntimeError("YouTube nimmt das Video nicht an, " + _error_text(e)) from None
 
-    def put(data: bytes, span: str):
+    def report(pos: int, count: int):
+        if on_progress:
+            on_progress(pos, total, count)
+    sender = _Sender(limit, cancelled, report)
+
+    def put(data: bytes, span: str, start: int = 0):
         """(video id or None, bytes received so far)"""
-        req = urllib.request.Request(target, data=data, method="PUT", headers={
-            "Authorization": f"Bearer {ses.access()}", "Content-Type": "video/*", "Content-Range": f"bytes {span}/{total}"})
+        req = urllib.request.Request(target, data=sender.pieces(data, start) if data else data, method="PUT", headers={
+            "Authorization": f"Bearer {ses.access()}", "Content-Type": "video/*", "Content-Length": str(len(data)),
+            "Content-Range": f"bytes {span}/{total}"})
         try:
             with urllib.request.urlopen(req, timeout=600) as r:
                 return json.loads(r.read())["id"], total
@@ -214,13 +283,12 @@ def upload(video: Path, title: str, description: str, client: dict, on_progress=
                 else:
                     f.seek(sent)
                     data = f.read(CHUNK)
-                    vid, now = put(data, f"{sent}-{sent + len(data) - 1}")
+                    vid, now = put(data, f"{sent}-{sent + len(data) - 1}", sent)
                     if now > sent:
                         fails = 0
                     sent = now
                 ask = False
-                if on_progress:
-                    on_progress(sent, total)
+                report(sent, sender.count)
                 if vid:
                     return vid
             except (OSError, urllib.error.URLError) as e:
@@ -318,6 +386,7 @@ def main() -> None:
     ap.add_argument("--title")
     ap.add_argument("--description-file", type=Path)
     ap.add_argument("--thumbnail", type=Path, help="JPEG or PNG, 1280x720")
+    ap.add_argument("--limit", default="", metavar="MB/s", help="upload not faster than this, e.g. 2.5")
     ap.add_argument("--set-thumbnail", metavar="LINK", help="only set --thumbnail for this video on YouTube (its address or id)")
     a = ap.parse_args()
     if a.set_thumbnail and not a.thumbnail:
@@ -334,10 +403,19 @@ def main() -> None:
             sys.exit(f"Vorschaubild nicht gesetzt: {e}")
         print("Vorschaubild gesetzt: " + studio_url(vid))
         return
-    text = a.description_file.read_text(encoding="utf-8") if a.description_file else ""
     try:
-        vid = upload(a.video, a.title, text, load_client(a.client),
-                     lambda s, t: print(f"\r{s / t:6.1%} von {t / 1e9:.1f} GB", end="", file=sys.stderr))
+        limit = parse_limit(a.limit)
+    except ValueError as e:
+        ap.error(str(e))
+    text = a.description_file.read_text(encoding="utf-8") if a.description_file else ""
+    speed = Speed()
+
+    def progress(sent, total, count):
+        now = time.monotonic()
+        speed.add(count, now)
+        print(f"\r{sent / total:6.1%} von {total / 1e9:.1f} GB, {speed.value(now) / 1e6:.1f} MB/s   ", end="", file=sys.stderr)
+    try:
+        vid = upload(a.video, a.title, text, load_client(a.client), progress, limit=lambda: limit)
     except RuntimeError as e:
         sys.exit(str(e))
     if a.thumbnail:

@@ -80,6 +80,7 @@ DEFAULTS = {
     "follow_ball": True,
     "scoreboard_pos": "tl",
     "youtube_client": "",
+    "youtube_limit": "",                 # MB/s, empty: no limit
     "logo": False,
     "logo_file": str(APP_DIR / "stehtischtennis.png"),
     "logo_height": "0.15",
@@ -1988,7 +1989,7 @@ def main() -> None:
             threading.Thread(target=work, daemon=True).start()
 
         # upload
-        up = {"stop": False, "busy": False, "link": ""}
+        up = {"stop": False, "busy": False, "link": "", "limit": 0.0}
         fu = ttk.LabelFrame(body, text="Auf YouTube hochladen (privat, veröffentlichen in YouTube Studio)", padding=6)
         fu.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         fu.columnconfigure(1, weight=1)
@@ -2078,7 +2079,27 @@ def main() -> None:
         up_lbl = ttk.Label(fu, text="Einrichtung der Zugangsdatei: siehe README, „YouTube“")
         up_lbl.grid(row=5, column=0, columnspan=4, sticky="w", pady=(4, 0))
         pic_btn = ttk.Button(fu, text="Nur Vorschaubild setzen…", command=lambda: only_thumbnail())
-        pic_btn.grid(row=6, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        pic_btn.grid(row=7, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        fs = ttk.Frame(fu)
+        fs.grid(row=6, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        speed_lbl = ttk.Label(fs, text="Upload: – MB/s", width=20)
+        speed_lbl.pack(side="left")
+        ttk.Label(fs, text="Limit:").pack(side="left")
+        ttk.Entry(fs, textvariable=v["youtube_limit"], width=7).pack(side="left", padx=4)
+        limit_lbl = ttk.Label(fs)
+        limit_lbl.pack(side="left")
+
+        def new_limit(*_):
+            """Counts at once, also during an upload, which reads up["limit"] in its own thread."""
+            import youtube
+            try:
+                up["limit"] = youtube.parse_limit(v["youtube_limit"].get())
+                limit_lbl.configure(text="MB/s (leer = unbegrenzt)")
+            except ValueError:                               # also while typing "0,5": the last limit stays
+                limit_lbl.configure(text="MB/s – ungültig, z. B. 2,5 (leer = unbegrenzt)")
+        limit_trace = v["youtube_limit"].trace_add("write", new_limit)
+        fs.bind("<Destroy>", lambda e: v["youtube_limit"].trace_remove("write", limit_trace) if e.widget is fs else None)
+        new_limit()
 
         def only_thumbnail():
             """For a video that is on YouTube already, so that it need not be uploaded again."""
@@ -2136,7 +2157,7 @@ def main() -> None:
         name = win.title()
 
         def show_title():
-            """Percent and remaining time in front of the window titles, counting down between the 32 MB steps."""
+            """Percent and remaining time in front of the window titles, and the speed: 0 when the connection hangs."""
             if not up["busy"]:
                 return
             left = up["left"]
@@ -2144,11 +2165,13 @@ def main() -> None:
                 left = max(0, left - (time.monotonic() - up["at"]))
             text = title_text(up["part"], left, "YouTube-Upload")
             win.title(f"{text} – {name}")
+            speed_lbl.configure(text=f"Upload: {up['speed'].value(time.monotonic()) / 1e6:.1f} MB/s".replace(".", ","))
             set_title("upload", text)
             root.after(1000, show_title)
 
         def reset_title():
             win.title(name)
+            speed_lbl.configure(text="Upload: – MB/s")
             set_title("upload", "")
 
         def begin():
@@ -2174,6 +2197,11 @@ def main() -> None:
             except RuntimeError as e:
                 messagebox.showerror("Hochladen", str(e), parent=win)
                 return
+            try:
+                youtube.parse_limit(v["youtube_limit"].get())
+            except ValueError as e:
+                messagebox.showerror("Hochladen", str(e), parent=win)
+                return
             image = None
             if picture.get().strip():
                 try:
@@ -2188,19 +2216,23 @@ def main() -> None:
                                        + (f"\n\nPlaylist: {target[1]}" if target else ""), parent=win):
                 return
             save_settings(current())
-            up.update(stop=False, busy=True, part=0.0, left=None, at=time.monotonic())
+            up.update(stop=False, busy=True, part=0.0, left=None, at=time.monotonic(), speed=youtube.Speed())
             up_btn.configure(text="Abbrechen")
             bar.configure(value=0)
             paint_bars(False, bar)
             up_lbl.configure(text="Verbinde … beim ersten Mal öffnet sich der Browser für die Anmeldung.")
             show_title()
-            t0 = time.monotonic()
 
-            def progress(sent, total):
-                left = (time.monotonic() - t0) / sent * (total - sent) if sent else None
+            def progress(sent, total, count):
+                now = time.monotonic()
 
                 def show():
-                    up.update(part=sent / total, left=left, at=time.monotonic())
+                    if up["stop"]:
+                        return
+                    up["speed"].add(count, now)
+                    rate = up["speed"].value(now)            # not the mean of all: the limit may have changed
+                    left = (total - sent) / rate if rate else None
+                    up.update(part=sent / total, left=left, at=now)
                     bar.configure(value=1000 * sent / total)
                     up_lbl.configure(text=f"{sent / 1e9:.1f} von {total / 1e9:.1f} GB, noch {fmt_eta(left)}")
                 post(show)
@@ -2208,7 +2240,8 @@ def main() -> None:
             def send():
                 vid, no_picture = None, ""
                 try:
-                    vid = youtube.upload(path, head, text, client, progress, lambda: up["stop"])
+                    vid = youtube.upload(path, head, text, client, progress, lambda: up["stop"],
+                                         limit=lambda: up["limit"])
                     msg = "Hochgeladen, privat: " + youtube.studio_url(vid)
                     if image:
                         try:

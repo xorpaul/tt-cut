@@ -80,6 +80,7 @@ All notable changes to this project are documented in this file. The format is b
 - Match type "Sommer Team Cup" in the GUI: "Runde durchsuchen…" finds the matches of a player in the groups of an association on mytischtennis.de and takes over report, game, names and set scores; also title, description and QTTR for YouTube. `report.py` reads these reports too. The site allows 360 requests in 30 minutes, so the search loads as little as possible, keeps what it has and says when it can go on.
 - YouTube: "Nur Vorschaubild setzen…" (`youtube.py --set-thumbnail LINK`) sets the thumbnail of a video that is on YouTube already, without uploading it again.
 - The scoreboard in the hall may show several sets in one video. Which rally is which point and who has the left number is worked out together with the rallies and the reported result; the review page asks when it stays unclear in the deciding set.
+- YouTube upload: the current speed in MB/s, and next to it a field to limit it (`youtube.py --limit`). The limit can be changed during the upload. Progress is shown twice a second instead of every 32 MB, the remaining time follows the current speed, and "Abbrechen" works at once.
 
 ### Changed
 
