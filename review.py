@@ -154,7 +154,7 @@ class Proxies:
             self.proc.wait()
 
 
-BOARD_VERSION = 4              # 3: several sets in one video were read as a single one
+BOARD_VERSION = 5              # 4: something else in the marked area could be taken for a number
 
 
 def board_path(video: Path) -> Path:
@@ -246,7 +246,7 @@ class Boards:
         self.ready()
 
     def work(self) -> None:
-        from board import Stopped, find_board, halt, misfit, try_board
+        from board import Stopped, find_board, halt, misfit, read_marked, try_board
         while True:
             with self.wake:
                 self.running = None
@@ -272,10 +272,7 @@ class Boards:
                                 and misfit(r, it["results"]) <= 3), None)
                     res = res or find_board(small, it["size"], it["duration"], it["results"], several)
                 else:
-                    # marked by hand: often the whole board and not just the numbers, then the search helps
-                    res = try_board(small, quad, it["size"], it["results"], several=several) \
-                        or find_board(small, it["size"], it["duration"], it["results"], several) \
-                        or try_board(small, quad, it["size"], it["results"], 0.12, several)
+                    res = read_marked(small, quad, it["size"], it["duration"], it["results"], several)
                 if res:
                     new = {"version": BOARD_VERSION, "own": job["own"], "status": "", **res,
                            **{k: job[k] for k in ("left",) if k in job and res["sets"] == 1}}
@@ -851,7 +848,8 @@ function shift(s,r,d){for(const p of s.points)if(p.start!=null&&p.start>=r[0]-.0
 async function tell(i,r,what,text){if(!await flush())return;try{const a=await fetch(api("/winner"),{method:"POST",body:JSON.stringify({video:i,t:(r[0]+r[1])/2,...what})});
   if(!a.ok)throw new Error((await a.json()).error);say(text)}catch(e){G={};say("Punkt: "+e.message,true)}await progress()}
 async function give(k,r){await commit();const m=moment((r[0]+r[1])/2);if(!m)return say("Der Spielstand wird noch berechnet.");
-  const p=pointAt(r),side=leftNear(m.s,r)===(k===0)?"near":"far",was_=stood(m,r),d=!p?(k?[0,1]:[1,0]):p.k===k?[0,0]:k?[-1,1]:[1,-1];
+  const p=pointAt(r);if(p&&p.board&&p.k!==k)return say("Die Anzeigetafel zeigt nach diesem Ballwechsel "+p.score.join(":")+", der Punkt bleibt. Stimmt die Tafel nicht: den Stand mit + und − richtigstellen.",true);
+  const side=leftNear(m.s,r)===(k===0)?"near":"far",was_=stood(m,r),d=!p?(k?[0,1]:[1,0]):p.k===k?[0,0]:k?[-1,1]:[1,-1];
   if(p){if(p.k!==k){shift(m.s,r,d);p.k=k;p.side=side;if(p.won)p.won=k?"B":"T"}p.fixed=true}
   await tell(n,r,{side,stood:was_,moved:asXY(m.s,d)},"Punkt für "+people(m.s,r)[k]+" gespeichert.")}
 let edit=null;

@@ -1740,6 +1740,9 @@ def board_left(board: dict, results) -> str | None:
     return side_of(board["final"], results)
 
 
+OLD_BOARD = "Tafel mit einer älteren Version gelesen"
+
+
 def points_from_boards(plans: list[SetPlan], expected: list[tuple[int, int]]) -> tuple[list[str], list[str]]:
     """The point sequence (T/B) of every set as read from the scoreboard in
     the hall, and what is missing for it."""
@@ -1753,8 +1756,7 @@ def points_from_boards(plans: list[SetPlan], expected: list[tuple[int, int]]) ->
             if board.get("none"):
                 raise FileNotFoundError
             if board.get("version") != BOARD_VERSION:
-                problems.append(f"{name}: Tafel mit einer älteren Version gelesen. Bitte „Schnitt prüfen…“ einmal öffnen, "
-                                "dann wird sie neu gelesen")
+                problems.append(f"{name}: {OLD_BOARD}. Bitte „Schnitt prüfen…“ einmal öffnen, dann wird sie neu gelesen")
                 continue
             pts = board["points"]
             left = board_left(board, [expected[n - 1]] if len(expected) == len(plans) else expected)
@@ -2828,7 +2830,15 @@ def cut_or_run(args, default_csv) -> None:
                 g = guess_points(plans, p, {} if p.detector else load_zones(args.zones), reviewed, expected,
                                  match.best_of, match.first_server, one_set_per_video, (match.top, match.bottom),
                                  ball=None if args.no_ball else args.hwaccel)
-            several = {v for v in several if g.get("boards", {}).get(str(v), {}).get("used")}
+            told = g.get("boards", {})
+            for v in several:
+                if not told.get(str(v), {}).get("used"):
+                    print(f"{v.name}: Die Anzeigetafel wurde gelesen, passt aber nicht zu den Ballwechseln ({told.get(str(v), {}).get('off', '?')} "
+                          "Abweichungen) und zählt nicht. Bitte in „Schnitt prüfen…“ nachsehen und neu markieren", file=sys.stderr)
+            for text in problems:
+                if OLD_BOARD in text:
+                    print(text, file=sys.stderr)
+            several = {v for v in several if told.get(str(v), {}).get("used")}
             if g["sets"] and (args.guess_points or all(pl.video in several for pl, q in zip(plans, sets) if not q)):
                 read = {pl.video: (pl, q) for pl, q in zip(plans, sets) if q}    # a scoreboard that was read counts
                 guessed = plans_from_guess(plans, g, p, reviewed)
