@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Read a click-tt match report (Spielbericht) from mytischtennis.de.
+"""Read a match report (Spielbericht) of click-tt or of the Sommer Team Cup
+from mytischtennis.de.
 
     python report.py <URL>              list all matches with set scores
     python report.py <URL> --player "Andreas Paul"
@@ -15,6 +16,7 @@ import json
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -52,8 +54,10 @@ class Report:
     date: str = ""
     league: str = ""
     season: str = ""                 # "Bezirk Mittelbaden 2026/27 - Erwachsene Bezirksoberliga"
+    score: str = ""                  # "6:1", only from the Sommer Team Cup
     matches: list[MatchResult] = field(default_factory=list)
     profiles: dict[str, str] = field(default_factory=dict)      # player -> address of the player page
+    qttr: dict[str, tuple[int | None, str]] = field(default_factory=dict)   # known from the report itself: value, where from
 
     def for_player(self, name: str) -> list[MatchResult]:
         words = name.casefold().replace(",", " ").split()       # any order: "Paul, Andreas"
@@ -156,10 +160,25 @@ def parse(html: str, url: str = "") -> Report:
     return rep
 
 
+class TooManyRequests(OSError):
+    """The site takes no more requests for some time (360 in 30 minutes)."""
+
+    def __init__(self, seconds: str | None = None):
+        wait = f"in {int(seconds) // 60 + 1} min" if (seconds or "").isdigit() else "später"
+        super().__init__(f"mytischtennis.de nimmt gerade keine weiteren Abrufe an, bitte {wait} noch einmal versuchen")
+
+
 def _get(url: str, timeout: float = 30) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (ttcut)"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read().decode("utf-8", errors="replace")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            if urllib.parse.urlsplit(r.geturl()).path == "/verify":     # asks for a person instead of showing the page
+                raise TooManyRequests(r.headers.get("retry-after"))
+            return r.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            raise TooManyRequests(e.headers.get("retry-after")) from None
+        raise
 
 
 QTTR_CACHE = Path.home() / ".ttcut_qttr.json"
@@ -209,7 +228,10 @@ def qttr_at_match(rep: Report, names: list[str], today: date | None = None) -> d
 
     EXACT: the value of today is still the one of that day, or it was stored
     when it was valid. LINEUP: from the line-up of the half season, a few
-    months older. TODAY: nothing better is public (the history needs a login)."""
+    months older. TODAY: nothing better is public (the history needs a login).
+    Reports of the Sommer Team Cup have the values of its ranking dates."""
+    if rep.qttr:
+        return {n: rep.qttr.get(n, (None, "")) for n in names}
     today = today or date.today()
     try:
         day = datetime.strptime(rep.date, "%d.%m.%Y").date()
@@ -280,7 +302,132 @@ def youtube_text(rep: Report, m: MatchResult, qttr: dict[str, int | None], own: 
     return title, "\n".join(x for x in [*lines, rep.season or rep.league, date] if x)
 
 
+# ---- Sommer Team Cup: pages of its own on mytischtennis.de, with the data as JSON inside ----
+
+STC = "https://www.mytischtennis.de/sommer-team-cup"
+STC_NAME = "Sommer Team Cup"
+STC_FIRST_YEAR = 2026                                       # there are no groups of the years before
+STC_ROUNDS = {"firstround": "Vorrunde", "secondround": "Rückrunde", "bf_quali": "Zwischenrunde",
+              "bf_firstround": "Bundesfinale Vorrunde"}
+STC_LEVELS = ("A", "B", "C")
+STC_ASSOCIATIONS = {
+    "BaTTV": "Baden", "ByTTV": "Bayern", "BeTTV": "Berlin", "TTVB": "Brandenburg", "FTTB": "Bremen", "HaTTV": "Hamburg",
+    "HeTTV": "Hessen", "TTVMV": "Mecklenburg-Vorpommern", "TTVN": "Niedersachsen", "PTTV": "Pfalz",
+    "RTTVR": "Rheinland/Rheinhessen", "STTB": "Saarland", "STTV": "Sachsen", "TTVSA": "Sachsen-Anhalt",
+    "TTVSH": "Schleswig-Holstein", "TTTV": "Thüringen", "TTBW": "Baden-Württemberg", "WTTV": "Westdeutschland"}
+# the seven games always come in this order; the schedule has only their numbers
+STC_GAMES = {"1": "A1-B2", "2": "A2-B1", "3": "A3-B3", "4": "DA1-DB1", "5": "A1-B1", "6": "A3-B2", "7": "A2-B3"}
+
+
+def _stc_page(path: str, year: int | str, round_: str, route: str, **query: str) -> dict:
+    """The data of a page of the Sommer Team Cup."""
+    ask = {k: str(x) for k, x in {"year": year, "round": round_, **query}.items() if x}
+    page = _get(f"{STC}/{path}" + ("?" + urllib.parse.urlencode(ask) if ask else ""))
+    start = re.search(r"window\.__remixContext\s*=\s*(?=\{)", page)
+    loaded = json.JSONDecoder().raw_decode(page, start.end())[0]["state"]["loaderData"] if start else {}
+    data = next((x for k, x in loaded.items() if k.endswith(route)), None)
+    if not data or data.get("error"):
+        raise ValueError(f"no data of the {STC_NAME} on the page {path}")
+    return data
+
+
+def stc_groups(association: str, year: int) -> list[tuple[str, str]]:
+    """Group and round of all groups with teams of that association."""
+    def ask(what: tuple[str, str]) -> list[tuple[str, str]]:
+        round_, level = what
+        data = _stc_page("verbaende", year, round_, "verbaende", association=association, level=level)
+        found = ((data.get("groupOverview") or {}).get("data") or {}).get(level) or {}
+        return [(g["group_external_id"], round_) for g in found.get("groups") or []]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        lists = pool.map(ask, [(r, level) for r in STC_ROUNDS for level in STC_LEVELS])
+        return list(dict.fromkeys(g for found in lists for g in found))
+
+
+def _stc_qttr(values: list[tuple[date, int | None]], day: date | None) -> tuple[int | None, str]:
+    """The last value from before the match and where it is from."""
+    known = [(d, q) for d, q in values if q and (day is None or d <= day)]
+    if not known:
+        return None, ""
+    d, q = max(known)
+    return q, EXACT if day and d == qttr_since(day) else f"Stichtag {d:%d.%m.%Y}"
+
+
+def _name(p: dict) -> str:
+    return _clean(f"{p['firstname']} {p['lastname']}")
+
+
+def stc_overview(group: str, year: int | str = "", round_: str = "") -> dict:
+    """The page with the teams of a group. It also has addresses and phone
+    numbers: do not keep it, only names, QTTR values and results are used."""
+    return _stc_page(f"gruppe/{group}/uebersicht", year, round_, "uebersicht")
+
+
+def stc_players(over: dict) -> list[str]:
+    return [_name(p) for t in over["group"]["teams"] for p in t["players"] or []]
+
+
+def stc_group(group: str, year: int | str = "", round_: str = "", over: dict | None = None) -> tuple[list[Report], bool]:
+    """The played matches of a group and whether these are all.
+    over: its stc_overview(), if that is there already."""
+    over = over or stc_overview(group, year, round_)
+    plan = _stc_page(f"gruppe/{group}/gruppenspielplan", year, round_, "gruppenspielplan")
+    year, round_ = over["setup"]["year"], over["setup"]["round"]
+    teams = over["group"]["teams"]
+    names = {p["player_external_id"]: _name(p) for t in teams for p in t["players"] or []}
+    values: dict[str, list] = {}
+    for t in teams:
+        for p in t["players"] or []:
+            for key, ranking in (("qttr_at_ranking_date", "qttrRankingDateFormatted"),
+                                 ("qttr_at_ranking_date_2", "qttrRankingDate2Formatted")):
+                if over.get(ranking):
+                    values.setdefault(names[p["player_external_id"]], []).append(
+                        (datetime.strptime(over[ranking], "%d.%m.%Y").date(), p.get(key)))
+    level = over["group"].get("performance_group")
+    season = f"{STC_NAME} {year} - {STC_ROUNDS.get(round_, round_)}" + (f", Leistungsklasse {level}" if level else "")
+    out = []
+    meetings = (plan.get("schedule") or {}).get("meetings") or []
+    for m in meetings:
+        result = m.get("result") or {}
+        games = result.get("games") or {}
+        if not games:
+            continue                                        # not played, or won without playing
+        ask = urllib.parse.urlencode({"year": year, "round": round_})
+        rep = Report(f"{STC}/gruppe/{group}/spielbericht/{m['meeting_external_id']}?{ask}",
+                     _clean(m["home_team"]["team_name"]), _clean(m["guest_team"]["team_name"]),
+                     m.get("formatted_date") or "", STC_NAME, season,
+                     "{home_games_won}:{guest_games_won}".format(**result["summary"]) if result.get("summary") else "")
+        for nr in sorted(games, key=int):
+            who = games[nr].get("players") or {}
+            sides = [[names.get(who[k]) for k in (f"player_{side}_1_id", f"player_{side}_2_id") if k in who] for side in "hg"]
+            sets = [(x["home"], x["guest"]) for x in sorted(games[nr].get("sets") or [], key=lambda x: x["set_no"])]
+            if sets and all(side and all(side) for side in sides):      # nobody was there to play it otherwise
+                rep.matches.append(MatchResult(STC_GAMES.get(nr, nr), *sides, sets))
+        try:
+            day = datetime.strptime(rep.date, "%d.%m.%Y").date()
+        except ValueError:
+            day = None
+        rep.qttr = {n: _stc_qttr(values[n], day) for g in rep.matches for n in g.home + g.away if n in values}
+        out.append(rep)
+    return out, bool(meetings) and all((m.get("result") or {}).get("is_final") for m in meetings)
+
+
+def _stc_report(url: str) -> Report:
+    where = re.search(r"/gruppe/([^/?#]+)/spielbericht/([^/?#]+)", url)
+    if not where:
+        raise ValueError(f"not a Spielbericht of the {STC_NAME}")
+    ask = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    for rep in stc_group(where.group(1), *(ask.get(k, [""])[0] for k in ("year", "round")))[0]:
+        if f"/spielbericht/{where.group(2)}?" in rep.url:
+            return rep
+    raise ValueError("this match has no result yet")
+
+
 def fetch(url: str, timeout: float = 30) -> Report:
+    if "/sommer-team-cup/" in url:
+        rep = _stc_report(url)
+        if not rep.matches:
+            raise ValueError("no games with set scores in this match")
+        return rep
     html = _get(url, timeout)
     rep = parse(html, url)
     if not rep.matches:

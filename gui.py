@@ -49,9 +49,12 @@ REQUIRED = {"ultralytics": "ultralytics", "torch": "torch", "cv2": "opencv-pytho
 
 MATCH_TYPES = {
     "league": "Rundenspiel (click-tt Spielbericht)",
+    "stc": "Sommer Team Cup (Spielbericht)",
     "firmenrunde": "Firmenrunde Karlsruhe",
     "free": "Turnier / Vereinsmeisterschaft / freies Spiel",
 }
+
+WITH_REPORT = ("league", "stc")           # match types with a report on mytischtennis.de
 
 DEFAULTS = {
     "videos": [],
@@ -108,6 +111,7 @@ DEFAULTS = {
     "dark_mode": False,
     "ffmpeg_dir": "",
     "league_url": DEFAULT_LEAGUE_URL,
+    "stc_association": "TTBW",
 }
 
 
@@ -275,51 +279,131 @@ def parse_schedule(page: str, base: str = "https://www.mytischtennis.de") -> lis
     return out
 
 
-def league_matches(url: str, force: bool = False, fetch_report=None, workers: int = 6) -> tuple[list[dict], float]:
-    """Played matches of the league with the single games of each report.
-    Cached a day in ~/.ttcut_league_cache.json; reports already in the cache are
-    not fetched again (they do not change), so a refresh only loads new ones."""
-    import urllib.request
-
-    import report
-    fetch_report = fetch_report or report.fetch
-    plan = schedule_url(url)
+def _league_cache() -> dict:
     try:
         cache = json.loads(LEAGUE_CACHE.read_text(encoding="utf-8"))
-        if "leagues" not in cache:
-            cache = {"leagues": {}}
+        return cache if "leagues" in cache else {"leagues": {}}
     except (OSError, ValueError):
-        cache = {"leagues": {}}
-    entry = cache["leagues"].get(plan)
-    now = time.time()
-    if entry and not force and now - entry["timestamp"] < 86400:
-        return entry["matches"], entry["timestamp"]
+        return {"leagues": {}}
 
-    req = urllib.request.Request(plan, headers={"User-Agent": "Mozilla/5.0 (ttcut)"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        matches = parse_schedule(r.read().decode("utf-8", errors="replace"))
-    known = {m["url"]: m["games"] for m in (entry or {}).get("matches", []) if m.get("games")}
 
-    def games_of(m: dict) -> None:
-        if m["url"] in known:
-            m["games"] = known[m["url"]]
-            return
-        try:
-            rep = fetch_report(m["url"])
-            m["games"] = [{"label": g.label, "pair": f"{' / '.join(g.home)} – {' / '.join(g.away)}",
-                           "result": "{}:{}".format(*g.sets_won()),
-                           "sets": ", ".join(f"{a}:{b}" for a, b in g.sets)} for g in rep.matches]
-        except Exception:  # noqa: BLE001 - one broken report must not stop the list
-            m["games"] = []
-
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(games_of, matches))
-    cache["leagues"][plan] = {"timestamp": now, "matches": matches}
+def _save_league_cache(cache: dict) -> None:
     try:
         LEAGUE_CACHE.write_text(json.dumps(cache, ensure_ascii=False, indent=1), encoding="utf-8")
     except OSError:
         pass
-    return matches, now
+
+
+def games_of_report(rep) -> list[dict]:
+    """The single games of a report as they are shown in the list."""
+    return [{"label": g.label, "pair": f"{' / '.join(g.home)} – {' / '.join(g.away)}", "result": "{}:{}".format(*g.sets_won()),
+             "sets": ", ".join(f"{a}:{b}" for a, b in g.sets)} for g in rep.matches]
+
+
+def league_matches(url: str, force: bool = False, fetch_report=None, workers: int = 6) -> tuple[list[dict], float, str]:
+    """Played matches of the league with the single games of each report, when
+    they were loaded and what went wrong. Cached a day in
+    ~/.ttcut_league_cache.json; reports already in the cache are not fetched
+    again (they do not change), so a refresh only loads new ones."""
+    import report
+    fetch_report = fetch_report or report.fetch
+    plan = schedule_url(url)
+    cache = _league_cache()
+    entry = cache["leagues"].get(plan)
+    now = time.time()
+    if entry and not force and now - entry["timestamp"] < 86400:
+        return entry["matches"], entry["timestamp"], ""
+
+    matches = parse_schedule(report._get(plan))
+    known = {m["url"]: m["games"] for m in (entry or {}).get("matches", []) if m.get("games")}
+    stopped: list[str] = []
+
+    def games_of(m: dict) -> None:
+        m["games"] = known.get(m["url"], [])
+        if m["games"] or stopped:
+            return
+        try:
+            m["games"] = games_of_report(fetch_report(m["url"]))
+        except report.TooManyRequests as e:
+            stopped.append(str(e))
+        except Exception:  # noqa: BLE001 - one broken report must not stop the list
+            pass
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(games_of, matches))
+    # stopped: keep what is there, but ask for the rest the next time
+    cache["leagues"][plan] = {"timestamp": 0 if stopped else now, "matches": matches}
+    _save_league_cache(cache)
+    return matches, now, stopped[0] if stopped else ""
+
+
+def stc_season(year: int, month: int) -> int:
+    """Year of the last Sommer Team Cup in that month; it starts in May."""
+    return year if month >= 5 else year - 1
+
+
+MAX_GROUPS = 8                            # of the Sommer Team Cup for one name; more means the name is too short
+
+
+def stc_matches(association: str, year: int, player: str, force: bool = False) -> tuple[list[dict], float, str]:
+    """Played matches of the groups of the Sommer Team Cup where that player is
+    in a team, oldest first, as league_matches() returns them.
+
+    The site has no search for players and allows 360 requests in 30 minutes.
+    So the names of all groups of the association are loaded once and kept,
+    then only the schedules of the right groups; finished groups never again."""
+    from urllib.error import HTTPError
+
+    import report
+    cache = _league_cache()
+    lists, groups = cache.setdefault("stc", {}), cache.setdefault("stc_groups", {})
+    key, now = f"{association} {year}", time.time()
+
+    def fresh(entry: dict | None, what: str, days: int) -> bool:
+        return bool(entry) and (entry.get("final") is True or now - entry.get(what, 0) < 86400 * days)
+    problems: list[Exception] = []
+
+    def blocked(e: Exception) -> bool:           # offline or too many requests; an error of one page is neither
+        return isinstance(e, OSError) and not isinstance(e, HTTPError)
+    if not fresh(lists.get(key), "timestamp", 0 if force else 1):
+        try:
+            lists[key] = {"timestamp": now, "groups": report.stc_groups(association, year)}
+        except Exception as e:  # noqa: BLE001 - an old list is better than none
+            if key not in lists:
+                raise
+            problems.append(e)
+    wanted = [(g, r) for g, r in lists[key]["groups"]]
+    overviews: dict[str, dict] = {}              # only for this call, they have contact data
+
+    def load(what, group: tuple[str, str]) -> None:
+        if any(blocked(e) for e in problems):    # no more of them
+            return
+        try:
+            what(*group)
+        except Exception as e:  # noqa: BLE001 - one broken group must not stop the others
+            problems.append(e)
+
+    def names(group: str, round_: str) -> None:
+        overviews[group] = over = report.stc_overview(group, year, round_)
+        groups.setdefault(group, {}).update(names_at=now, players=report.stc_players(over))
+
+    def schedule(group: str, round_: str) -> None:
+        reps, final = report.stc_group(group, year, round_, overviews.get(group))
+        groups[group].update(timestamp=now, final=final, matches=[
+            {"date": rep.date, "home": rep.home_team, "away": rep.away_team, "score": rep.score, "url": rep.url,
+             "games": games_of_report(rep)} for rep in reps])
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(lambda g: load(names, g), [g for g in wanted if not fresh(groups.get(g[0]), "names_at", 1 if force else 7)]))
+        mine = [g for g in wanted if any(plays_in(n, player) for n in groups.get(g[0], {}).get("players", []))]
+        note = f"{len(mine)} Gruppen passen zu „{player}“, bitte den Namen genauer angeben" if len(mine) > MAX_GROUPS else ""
+        mine = mine[:MAX_GROUPS]
+        list(pool.map(lambda g: load(schedule, g), [g for g in mine if not fresh(groups[g[0]], "timestamp", 0 if force else 1)]))
+    _save_league_cache(cache)
+    loaded = [groups[g] for g, _ in mine if "matches" in groups[g]]
+    matches = sorted((m for g in loaded for m in g["matches"]), key=lambda m: m["date"].split(".")[::-1])
+    problems.sort(key=lambda e: not blocked(e))
+    return matches, min((g["timestamp"] for g in loaded if not g["final"]), default=now), str(problems[0]) if problems else note
 
 
 def points_lines(text: str) -> list[str]:
@@ -1040,12 +1124,28 @@ def main() -> None:
     fm.pack(fill="x", pady=6)
     for i, (key, label) in enumerate(MATCH_TYPES.items()):
         ttk.Radiobutton(fm, text=label, value=key, variable=v["match_type"],
-                        command=lambda: show_type()).grid(row=0, column=i, sticky="w", padx=(0, 10))
+                        command=lambda: show_type()).grid(row=i // 2, column=i % 2, sticky="w", padx=(0, 10))
 
     league = ttk.Frame(fm)
-    ttk.Label(league, text="Liga (click-tt):").grid(row=4, column=0, sticky="w", pady=(4, 0))
-    ttk.Entry(league, textvariable=v["league_url"]).grid(row=4, column=1, columnspan=2, sticky="ew", padx=4,
-                                                         pady=(4, 0))
+    source_lbl = ttk.Label(league)
+    source_lbl.grid(row=4, column=0, sticky="w", pady=(4, 0))
+    league_entry = ttk.Entry(league, textvariable=v["league_url"])
+    cup = ttk.Frame(league)
+    cup_box = ttk.Combobox(cup, state="readonly", width=34, values=[f"{name} ({k})" for k, name in report.STC_ASSOCIATIONS.items()])
+    cup_box.pack(side="left")
+    if v["stc_association"].get() not in report.STC_ASSOCIATIONS:
+        v["stc_association"].set(DEFAULTS["stc_association"])
+    cup_box.current(list(report.STC_ASSOCIATIONS).index(v["stc_association"].get()))
+
+    def pick_association(_e=None):
+        v["stc_association"].set(list(report.STC_ASSOCIATIONS)[cup_box.current()])
+        cup_box.selection_clear()
+    cup_box.bind("<<ComboboxSelected>>", pick_association)
+    ttk.Label(cup, text="Jahr:").pack(side="left", padx=(8, 0))
+    last_cup = max(report.STC_FIRST_YEAR, stc_season(*time.localtime()[:2]))
+    cup_year = ttk.Combobox(cup, state="readonly", width=6, values=list(range(last_cup, report.STC_FIRST_YEAR - 1, -1)))
+    cup_year.current(0)
+    cup_year.pack(side="left", padx=4)
     ttk.Button(league, text="Runde durchsuchen…", command=lambda: league_browser()).grid(
         row=4, column=3, sticky="w", pady=(4, 0))
     ttk.Label(league, text="Spielbericht-URL:").grid(row=0, column=0, sticky="w")
@@ -1073,7 +1173,7 @@ def main() -> None:
     other.columnconfigure(1, weight=1)
 
     common = ttk.Frame(fm)
-    common.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+    common.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(6, 0))
     ttk.Label(common, text="Spieler oben:").grid(row=0, column=0, sticky="w")
     ttk.Entry(common, textvariable=v["top"]).grid(row=0, column=1, sticky="ew", padx=4)
     ttk.Label(common, text="Spieler unten:").grid(row=1, column=0, sticky="w")
@@ -1107,17 +1207,24 @@ def main() -> None:
         t = v["match_type"].get()
         league.grid_forget()
         other.grid_forget()
-        if t == "league":
-            league.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        if t in WITH_REPORT:
+            league.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+            source_lbl.configure(text="Verband:" if t == "stc" else "Liga (click-tt):")
+            for kind, widget in (("league", league_entry), ("stc", cup)):
+                if kind == t:
+                    widget.grid(row=4, column=1, columnspan=2, sticky="ew", padx=4, pady=(4, 0))
+                else:
+                    widget.grid_forget()
         else:
-            other.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+            other.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(6, 0))
             if t == "firmenrunde" and not v["event"].get():
                 v["event"].set("Firmenrunde Karlsruhe")
 
     def load_report():
         url = v["report_url"].get().strip()
         if not url:
-            messagebox.showwarning("Spielbericht", "Bitte die URL des click-tt-Spielberichts eintragen.")
+            messagebox.showwarning("Spielbericht", "Bitte die URL des Spielberichts auf mytischtennis.de eintragen oder das Spiel "
+                                                   "über „Runde durchsuchen…“ auswählen.")
             return
         log(f"Lade Spielbericht {url}")
 
@@ -1449,7 +1556,7 @@ def main() -> None:
             match_file.write_text(json.dumps(match_dict(c), indent=2, ensure_ascii=False), encoding="utf-8")
             log(f"Match-Datei: {match_file}")
         def done():                     # match finished: offer title, description and upload
-            if dry_run or c["match_type"] == "league" and (not state["report"] or match_box.current() < 0):
+            if dry_run or c["match_type"] in WITH_REPORT and (not state["report"] or match_box.current() < 0):
                 return
             if c["scoreboard"]:
                 root.after(300, youtube_window)
@@ -1757,9 +1864,9 @@ def main() -> None:
             threading.Thread(target=work, daemon=True).start()
         show(pos[0])
 
-    # ---- title and description for YouTube, for league matches with the QTTR values of the players
+    # ---- title and description for YouTube, for matches with a report with the QTTR values of the players
     def youtube_window(only_picture: bool = False):
-        if v["match_type"].get() != "league":
+        if v["match_type"].get() not in WITH_REPORT:
             youtube_for(None, None, only_picture)
             return
         i = match_box.current()
@@ -1785,7 +1892,7 @@ def main() -> None:
         threading.Thread(target=work, daemon=True).start()
 
     def youtube_for(rep, m, only_picture: bool = False):
-        """rep and m: click-tt report and match, None for other matches.
+        """rep and m: report and match, None for matches without a report.
         only_picture: just the window for the thumbnail, e.g. for a video that is on YouTube already."""
         own = v["player_filter"].get().strip()
         win = tk.Toplevel(root)
@@ -1870,7 +1977,7 @@ def main() -> None:
                         values[n].set(str(val))
                         kinds[n].configure(text={report.EXACT: "gültig am Spieltag",
                                                  report.LINEUP: "aus der Mannschaftsmeldung der Halbserie, etwas älter",
-                                                 report.TODAY: "heutiger Wert, bitte prüfen"}[kind])
+                                                 report.TODAY: "heutiger Wert, bitte prüfen"}.get(kind, kind))
                 missing = [n for n, (val, _) in found.items() if not val]
                 info.configure(text=err or ("Nicht gefunden: " + ", ".join(missing) if missing else
                                             "Werte von mytischtennis.de, hier änderbar."))
@@ -2701,10 +2808,13 @@ def main() -> None:
             q.put(("call", show))
         threading.Thread(target=work, daemon=True).start()
 
-    # ---- league browser: all played games of the league, searchable
+    # ---- league browser: all played games of the league or of the Sommer Team Cup, searchable
     def league_browser():
+        cup_wanted = v["match_type"].get() == "stc"
+        association, year = v["stc_association"].get(), int(cup_year.get())
         win = tk.Toplevel(root)
-        win.title("Runde durchsuchen – click-tt Spielplan")
+        win.title(f"Runde durchsuchen – {report.STC_NAME} {year}, {report.STC_ASSOCIATIONS[association]}" if cup_wanted else
+                  "Runde durchsuchen – click-tt Spielplan")
         win.geometry("1000x600")
         win.configure(bg=colors()["bg"])
         top = ttk.Frame(win, padding=8)
@@ -2719,9 +2829,13 @@ def main() -> None:
         refresh.pack(side="right")
         line = ttk.Frame(win, padding=(8, 0, 8, 8))
         line.pack(fill="x")
-        ttk.Label(line, text="Spieler hervorheben:").pack(side="left")
+        ttk.Label(line, text="Spieler suchen:" if cup_wanted else "Spieler hervorheben:").pack(side="left")
         player = tk.StringVar(value=v["player_filter"].get())
-        ttk.Entry(line, textvariable=player, width=26).pack(side="left", padx=6)
+        player_entry = ttk.Entry(line, textvariable=player, width=26)
+        player_entry.pack(side="left", padx=6)
+        if cup_wanted:                           # only the groups of this player are loaded
+            ttk.Button(line, text="Suchen", command=lambda: load(False)).pack(side="left", padx=(0, 8))
+            player_entry.bind("<Return>", lambda _e: load(False))
         only = tk.BooleanVar(value=False)
         ttk.Checkbutton(line, text="nur diese Spiele zeigen", variable=only, command=lambda: render()).pack(side="left")
         ttk.Button(line, text="Nächstes Spiel ▼", command=lambda: next_hit()).pack(side="left", padx=8)
@@ -2780,16 +2894,23 @@ def main() -> None:
                 tree.see(hits[0])
 
         def load(force: bool):
+            name = player.get().strip()
+            if cup_wanted and len(name) < 3:
+                info.configure(text="Bitte den Namen des Spielers eintragen")
+                player_entry.focus_set()
+                return
+            if str(refresh.cget("state")) == "disabled":
+                return                           # still loading
             refresh.configure(state="disabled")
-            info.configure(text="lade Spielplan und Spielberichte …")
+            info.configure(text="suche die Gruppen des Spielers …" if cup_wanted else "lade Spielplan und Spielberichte …")
             url = v["league_url"].get().strip() or DEFAULT_LEAGUE_URL
 
             def work():
                 try:
-                    ms, ts = league_matches(url, force=force)
+                    ms, ts, note = stc_matches(association, year, name, force) if cup_wanted else league_matches(url, force)
                     err = None
                 except Exception as e:  # noqa: BLE001
-                    ms, ts, err = [], 0.0, e
+                    ms, ts, note, err = [], 0.0, "", e
 
                 def done():
                     if not win.winfo_exists():
@@ -2802,6 +2923,10 @@ def main() -> None:
                     age = int((time.time() - ts) / 60)
                     info.configure(text=f"{len(ms)} Begegnungen, Stand "
                                         f"{'gerade eben' if age < 1 else f'vor {age} min' if age < 60 else f'vor {age // 60} h'}")
+                    if note or not ms:
+                        log("Runde durchsuchen: " + (note or "nichts gefunden"))
+                        info.configure(text=note or f"„{name}“ steht in keiner Mannschaft dieses Verbands" if cup_wanted else
+                                       note or "keine gespielten Begegnungen")
                     render()
                 q.put(("call", done))
             threading.Thread(target=work, daemon=True).start()
@@ -2812,7 +2937,7 @@ def main() -> None:
                 return
             url, label = rows[sel[0]]
             win.destroy()
-            v["match_type"].set("league")
+            v["match_type"].set("stc" if cup_wanted else "league")
             show_type()
             v["report_url"].set(url)
             state["pick"] = label or None
