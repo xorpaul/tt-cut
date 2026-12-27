@@ -154,7 +154,7 @@ class Proxies:
             self.proc.wait()
 
 
-BOARD_VERSION = 3              # older readings could be bent to the reported result: read again
+BOARD_VERSION = 4              # 3: several sets in one video were read as a single one
 
 
 def board_path(video: Path) -> Path:
@@ -165,10 +165,11 @@ class Boards:
     """Reads the scoreboard standing in the hall (board.py) in the background.
     The corners marked in one video are used for the others too, until they
     are marked there as well. search: look for the board where nothing is
-    marked yet; a removed or not found board is remembered as {"none": true}."""
+    marked yet; a removed or not found board is remembered as {"none": true}.
+    ready: called when a board was read or taken away."""
 
     def __init__(self, items: list[dict], proxies: Proxies, search: bool = False):
-        self.items, self.proxies = items, proxies
+        self.items, self.proxies, self.ready = items, proxies, lambda: None
         self.queue: list[int] = []
         self.wake = threading.Condition()
         self.running: int | None = None          # video whose board is being searched or read
@@ -180,7 +181,8 @@ class Boards:
                     it["board"] = b
                 elif "points" in b:
                     own = bool(b.get("own"))
-                    it["board"] = {"quad": b["quad"] if own or not search else None, "own": own, "status": "wartet"}
+                    it["board"] = {"quad": b["quad"] if own or not search else None, "own": own, "status": "wartet",
+                                   **{k: b[k] for k in ("left",) if k in b}}
                     self.queue.append(k)
                 elif search and b.get("none") and b.get("version") != BOARD_VERSION:
                     raise ValueError("not found by an older version: search again")
@@ -241,9 +243,10 @@ class Boards:
                 self.queue.remove(i)
             board_path(self.items[i]["path"]).write_text(
                 json.dumps({"none": True, "version": BOARD_VERSION}), encoding="utf-8")
+        self.ready()
 
     def work(self) -> None:
-        from board import Stopped, far, find_board, halt, try_board
+        from board import Stopped, find_board, halt, misfit, try_board
         while True:
             with self.wake:
                 self.running = None
@@ -263,18 +266,19 @@ class Boards:
                 job["status"] = "wird gelesen" if job["quad"] else "wird gesucht"
                 known = [o["board"]["quad"] for o in self.items if o["board"] and "points" in o["board"]]
             try:
-                small, quad = proxy_path(it["path"]), job["quad"]
+                small, quad, several = proxy_path(it["path"]), job["quad"], not it.get("one_set")
                 if not quad:                             # first where it stands in another video
-                    res = next((r for q in known[-1:] if (r := try_board(small, q, it["size"], it["results"]))
-                                and far(r["final"], it["results"]) <= 3), None)
-                    res = res or find_board(small, it["size"], it["duration"], it["results"])
+                    res = next((r for q in known[-1:] if (r := try_board(small, q, it["size"], it["results"], several=several))
+                                and misfit(r, it["results"]) <= 3), None)
+                    res = res or find_board(small, it["size"], it["duration"], it["results"], several)
                 else:
                     # marked by hand: often the whole board and not just the numbers, then the search helps
-                    res = try_board(small, quad, it["size"], it["results"]) \
-                        or find_board(small, it["size"], it["duration"], it["results"]) \
-                        or try_board(small, quad, it["size"], it["results"], 0.12)
+                    res = try_board(small, quad, it["size"], it["results"], several=several) \
+                        or find_board(small, it["size"], it["duration"], it["results"], several) \
+                        or try_board(small, quad, it["size"], it["results"], 0.12, several)
                 if res:
-                    new = {"version": BOARD_VERSION, "own": job["own"], "status": "", **res}
+                    new = {"version": BOARD_VERSION, "own": job["own"], "status": "", **res,
+                           **{k: job[k] for k in ("left",) if k in job and res["sets"] == 1}}
                 elif quad and job["own"]:
                     new = {"quad": quad, "own": True, "status": "nicht lesbar. Bitte nur die beiden großen Zahlen "
                                                                 "eng umranden, nicht die ganze Tafel"}
@@ -294,6 +298,7 @@ class Boards:
                             board_path(it["path"]).write_text(json.dumps(keep), encoding="utf-8")
                         except OSError as e:
                             print(f"{it['name']}: scoreboard not saved: {e}", file=sys.stderr)
+            self.ready()
 
 
 class Guesser:
@@ -403,7 +408,8 @@ class Guesser:
             self.wake.clear()
             try:
                 g = self.solve([list(it["rallies"]) for it in self.items])
-                new = {"status": "", "colors": g.get("colors"), "named": bool(g["sets"] and g["sets"][0]["seq"]), "notes": g["notes"], "sets": [
+                new = {"status": "", "colors": g.get("colors"), "named": bool(g["sets"] and g["sets"][0]["seq"]), "notes": g["notes"],
+                       "boards": [(g.get("boards") or {}).get(str(it["path"])) for it in self.items], "sets": [
                     {"video": next(k for k, it in enumerate(self.items) if str(it["path"]) == q["video"]),
                      "score": q["score"], "set_no": q["set_no"], "points": q["points"], "x_top": q["x_top"], "start": q["start"], "begins_at": q["begins_at"]} for q in g["sets"]]}
             except (Exception, SystemExit) as e:  # noqa: BLE001 - the review works without it
@@ -432,8 +438,12 @@ class Follower:
         self.wake.set()
 
     def videos(self) -> dict:
-        """Their rallies; where the scoreboard was read nothing is guessed"""
-        return {it["path"]: list(it["rallies"]) for it in self.items if not (it["board"] and "points" in it["board"])}
+        """Their rallies. Not where a scoreboard was read for the only set and
+        fits: it tells the winners. With several sets the ball has to tell
+        whose number is the left one."""
+        from points import board_fits
+        told = lambda b, rs: b and "points" in b and b.get("sets", 1) == 1 and board_fits(b, [r[:2] for r in rs if not (len(r) > 2 and r[2])])[0]
+        return {it["path"]: list(it["rallies"]) for it in self.items if not told(it["board"], it["rallies"])}
 
     def stop(self, leave: bool) -> None:
         """leave: what is done counts, and cutting does not go on with the rest"""
@@ -495,6 +505,7 @@ def serve(items: list[dict], save, hwaccel: list[str], open_browser: bool = True
     boards = Boards(items, proxies, find_board)
     guesser = Guesser(items, solve)
     follower = Follower(items, follow, guesser.again)
+    boards.ready = lambda: (guesser.again(), follower.look())
     result = {"action": "close"}
     lock = threading.Lock()
 
@@ -763,9 +774,13 @@ function info(){const c=num(W()),p=W().points,l=R().length-c;$("count").textCont
 function tabs(){$("tabs").replaceChildren(...vids.map((w,i)=>{const b=document.createElement("button");
   b.textContent=(w.done?"✓ ":"")+w.name+(w.points!=null&&w.points!==num(w)?"  ("+num(w)+"/"+w.points+")":"");
   b.className=i===n?"on":"";b.onclick=()=>open_(i);return b}))}
+// Points on the board; with several sets like split() in board.py: the last one of a set is often never turned
+function played(b){if(!(b.sets>1))return b.points;const L=[];let q=null;
+  const end=t=>{if(q){const x=Math.max(q[2],q[3]),y=Math.min(q[2],q[3]);if(x>=10&&x>y&&(x<11||x-y<2))L.push([q[1],t,q[2]+(q[2]>q[3]),q[3]+(q[3]>q[2])])}q=null};
+  for(const p of b.points){if(!p[2]&&!p[3]){end(p[0]);continue}if(!q||q[2]+q[3]!==p[2]+p[3])L.push(p);q=p}end(1e9);return L}
 // Scoreboard in the hall: match its points with the rallies, one by one in order. The umpire may turn
 // the number long after the rally, even during the next one: the usual delay of this video costs nothing.
-function align(){const b=W().board,P=b&&b.points;if(!P)return null;const r=R().filter(x=>!x[2]);
+function align(){const b=W().board,P=b&&b.points&&played(b);if(!P)return null;const r=R().filter(x=>!x[2]);
   const lag=(x,p)=>p[0]>x[1]?p[0]-x[1]:p[1]<x[1]?p[1]-x[1]:0;let al=match(r,P,0,lag);
   for(let k=0;k<2;k++){const d=al.pairs.map(q=>lag(...q)).sort((x,y)=>x-y);if(d.length<4)break;al=match(r,P,Math.max(0,d[d.length>>1]),lag)}return al}
 function match(r,P,usual,lag){const a=r.length,m=P.length;
@@ -778,11 +793,11 @@ function match(r,P,usual,lag){const a=r.length,m=P.length;
   const extra=[],missing=[],pairs=[];for(let i=a,j=m;i||j;){const k=w[i][j];if(k===1)extra.push(r[--i]);else if(k===2)missing.push(P[--j]);else pairs.push([r[--i],P[--j]])}
   return{extra,missing,pairs}}
 function spots(){const al=align(),b=W().board,off=al?al.extra.length+al.missing.length:0;
-  const trust=al&&b.visible>=.25&&off<=Math.max(3,.3*al.pairs.length);
+  const many=!!al&&b.sets>1,used=many&&G.boards&&G.boards[n],trust=used?used.used:al&&b.visible>=.25&&off<=Math.max(3,.3*al.pairs.length);W().trust=trust;
   // the board settles what the detector was unsure about: rallies with a point, and gaps without one
   const L=W().doubtful.filter(d=>!trust||(d.why.startsWith("vielleicht fehlt")?al.missing.some(p=>d.t>p[0]-20&&d.t<p[1]+5):
     !al.pairs.some(q=>q[0][0]-1<=d.t&&d.t<=q[0][1])));
-  if(trust){al.extra.forEach(r=>L.push({t:r[0],why:"Tafel: kein Punkt (Netzangabe?)",board:1}));
+  if(trust&&!guessing()){al.extra.forEach(r=>L.push({t:r[0],why:"Tafel: kein Punkt (Netzangabe?)",board:1}));
     al.missing.forEach(p=>L.push({t:p[0],why:"Tafel: "+p[2]+":"+p[3]+" ohne Ballwechsel",board:1}))}
   if(guessing())(G.notes||[]).forEach(q=>{const st=G.sets.find(s=>s.set_no===q.set);if(q.bad&&q.t!=null&&st&&st.video===n)L.push({t:q.t,why:"Punkte: "+q.text})});
   L.sort((x,y)=>x.t-y.t);W().spots=L;
@@ -791,19 +806,22 @@ function spots(){const al=align(),b=W().board,off=al?al.extra.length+al.missing.
   if(!L.length)$("spots").textContent="keine";
   const S=searching(W());$("bstop").style.display=S?"":"none";$("bdel").style.display=b&&!b.none&&!S?"":"none";$("bmark").textContent=b&&b.points?"Neu markieren…":"Tafel markieren…";
   $("board").textContent=!b?"Steht im Bild eine Tafel, kann ttcut den Spielstand mitlesen.":b.status?"Tafel: "+b.status+(b.none?". Steht eine im Bild, bitte markieren.":b.status.startsWith("nicht")?".":" "):
-    b.points.length+" Punkte bis "+b.final[0]+":"+b.final[1]+" gelesen. "+(!trust?"Passt schlecht zu den Ballwechseln ("+off+" Abweichungen), deshalb ohne Hinweise. Bitte neu markieren.":off?"Abweichungen stehen unten.":"Passt zu allen Ballwechseln.");
+    (many?b.sets+" Sätze mit "+played(b).length+" Punkten":b.points.length+" Punkte bis "+b.final[0]+":"+b.final[1])+" gelesen. "+
+    (!trust?"Passt schlecht zu den Ballwechseln ("+off+" Abweichungen), deshalb zählt die Tafel nicht. Ist die falsche Stelle markiert, bitte neu markieren.":
+      (many&&guessing()?"Der Spielstand kommt von der Tafel. ":"")+(off?"Abweichungen stehen unten.":"Passt zu allen Ballwechseln."));
   if(busy(W())){const e=document.createElement("span");e.id="dots";$("board").append(e);dots()}whoLeft()}
 // . .. ... while the board is searched or read; by the clock, so that redrawing does not restart it
 function dots(){const e=$("dots");if(e)e.textContent=".".repeat(1+Math.floor(Date.now()/500)%3)}
 setInterval(dots,100);
-// Score worked out from serves and changes of ends; a scoreboard that was read counts more
+// Score worked out from serves and changes of ends. A scoreboard that was read for the only set of a video counts
+// more, unless it does not fit; with several sets it is part of the calculation
 let following=false;
 function showBall(b){following=b.share!==undefined;$("ball").style.display=following?"":"none";if(!following)return;
   $("ball").querySelector("span").textContent="Wird verfolgt, danach stimmen die Gewinner der Ballwechsel öfter: "+Math.floor(b.share*100)+" %"+(b.left==null?"":" · noch etwa "+about(b.left))}
 async function stopBall(){try{await fetch(api("/ball"),{method:"POST",body:"{}"})}catch(x){}await progress()}
 $("ball").lastChild.onclick=e=>{e.currentTarget.blur();stopBall()};
 const about=q=>q<60?Math.max(1,q)+" s":Math.floor(q/60)+":"+String(q%60).padStart(2,"0")+" min";
-let G={};const guessing=()=>G.sets&&!(W().board&&W().board.points);
+let G={};const guessing=()=>G.sets&&!(W().board&&W().board.points&&!(W().board.sets>1)&&W().trust!==false);
 const pointAt=r=>guessing()?G.sets.filter(s=>s.video===n).flatMap(s=>s.points).find(p=>p.start!=null&&p.start<(r[0]+r[1])/2&&(r[0]+r[1])/2<p.end):null;
 const winner=p=>p.won?W().names[p.won==="T"?0:1]:p.side==="near"?"vorne":"hinten";
 function showGuess(){[$("gbox"),...document.querySelectorAll(".gkey")].forEach(e=>e.style.display=G.status!==undefined?"":"none");const box=$("guess");
@@ -856,7 +874,7 @@ async function newSet(){await commit();const x=setAt(v.currentTime);if(!x)return
 $("newset").onclick=()=>{$("newset").blur();newSet()};
 const ended=(s,r)=>!pointAt(r)&&r[0]>Math.max(...s.points.map(p=>p.start||0));   // after the last point of the set
 let shown="";
-function showScore(t){const box=$("score"),b=W().board,B=b&&b.points,m=B?null:moment(t);if(edit&&(!m||m.done!==edit.r||m.s.set_no!==edit.m.s.set_no))commit();
+function showScore(t){const box=$("score"),b=W().board,B=!guessing()&&b&&b.points,m=B?null:moment(t);if(edit&&(!m||m.done!==edit.r||m.s.set_no!==edit.m.s.set_no))commit();
   let o={on:0};if(B){const p=B.filter(p=>(p[0]+p[1])/2<=t).pop();o={on:1,x:p?[p[2],p[3]]:[0,0],names:["Tafel links","Tafel rechts"],info:["Stand der Anzeigetafel",""]}}
   else if(m){const S=G.sets,at=S.indexOf(m.s),won=[0,0];S.slice(0,at).forEach(s=>won[s.score[0]>s.score[1]?0:1]++);const no=r=>R().indexOf(r)+1,p=m.ask&&pointAt(m.ask);
     o={on:1,x:edit?edit.x:stand(m.s,m.done),edit:!!edit,names:people(m.s,m.ask),info:["Satz "+m.s.set_no+(G.named?"  ·  Sätze "+won.join(":"):""),(m.live?"Ballwechsel "+no(m.live)+" läuft":m.done?"nach Ballwechsel "+no(m.done):"vor dem ersten Ballwechsel")+(G.status?"  ·  rechnet …":"")],
@@ -880,7 +898,7 @@ function paint(){if(!G.named)return["#4fb3a5","#a58be0"];   // who is who is not
   const to=(x[0]+x[1]+x[2])/3>140?0:255;return[a,"#"+y.map(q=>Math.round(q+(to-q)*.6).toString(16).padStart(2,"0")).join("")]}
 const searching=w=>busy(w)&&!w.board.quad;
 const busy=w=>w.board&&w.board.status&&!w.board.status.startsWith("nicht");
-function whoLeft(){const b=W().board,box=$("who");box.replaceChildren();if(!b||!b.points)return;const[x,y]=b.final,s=new Set(),Q=W().results;
+function whoLeft(){const b=W().board,box=$("who");box.replaceChildren();if(!b||!b.points||b.sets>1)return;const[x,y]=b.final,s=new Set(),Q=W().results;
   // like side_of() in board.py: the reported result may be wrong, the nearest one counts
   const dist=(p,q)=>Math.min(99,...Q.map(r=>Math.abs(r[0]-p)+Math.abs(r[1]-q))),dt=dist(x,y),db=dist(y,x),near=Math.min(dt,db);
   if(dt!==db&&near<=3&&(!near||Q.length===1))s.add(dt<db?"top":"bottom");

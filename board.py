@@ -6,9 +6,10 @@ corner of the left number to the lower left one, clockwise). Two frames per
 second are compared with drawn digits (digits.png), then the most likely
 sequence of scores is searched: it starts at 0:0 and only ever goes up by one
 point, so moments in which a player hides the board or the digits are
-misread do not matter. The digits of this board are learned on the way.
+misread do not matter. The digits of this board are learned on the way. A
+video may hold several sets: then the board goes back to 0:0 in between.
 
-    python board.py VIDEO x,y x,y x,y x,y [11:8]     (corners in 0..1)
+    python board.py VIDEO x,y x,y x,y x,y [11:8]     (corners in 0..1; a result: only one set)
 """
 from __future__ import annotations
 
@@ -30,6 +31,8 @@ FIRST, SURE = 0.62, 0.75               # similarity needed with drawn / learned 
 GAP = 10                               # least number of frames between two points, 5 s
 TRUST = 20                             # the reported result may fit this much worse (a wrong one: about 40)
 LEARN = 0.05                           # a frame teaches a number only if no other one fits much better
+NEW_SET, NOT_SHOWN = 6.0, 2.0          # cost of a new set, and if the last point of the set before was never turned
+TURNED = 6.0                           # cost of the numbers changing places at the change of ends in the deciding set
 
 
 def norm(p):
@@ -167,16 +170,26 @@ def follow(frames, quad, drawn, step: int = 40):
     return out
 
 
-def decode(sim, need: float, finals):
+def left_out(a: int, b: int) -> tuple[int, int] | None:
+    """The result of a set if a:b is one point before its end: many umpires
+    clear the board without turning the last point."""
+    return next((s for s in ((a + 1, b), (a, b + 1)) if finished(*s)), None) if not finished(a, b) else None
+
+
+def decode(sim, need: float, finals, several: bool = False):
     """Most likely score per frame, and how well it fits. After a point the
-    score stays for at least GAP frames: a rally takes its time."""
+    score stays for at least GAP frames: a rally takes its time. several: a
+    set may be followed by another one, from 0:0 again."""
     ev = [np.maximum(8 * (s - need), -1.5) for s in sim]
     n, k = sim[0].shape
     none, step = -1e9, 3.0
     v = np.full((GAP, k, k), none)                   # frames since the last point, the score
     v[-1, 0, 0] = 0
-    back = np.zeros((n, k, k), np.int8)              # how the point was made
+    back = np.zeros((n, k, k), np.int8)              # how the point was made: 1 left, 2 right, 3 new set, 4 the numbers changed places
     stay = np.zeros((n, k, k), bool)                 # or the score was there for longer
+    ends = np.array([[0.0 if finished(a, b) and (max(a, b) == 11 or abs(a - b) == 2) else NOT_SHOWN if left_out(a, b) else np.inf
+                      for b in range(k)] for a in range(k)])
+    before = np.zeros(n, int)                        # the last score of the set before, if a set begins here
     for i in range(n):
         new = np.full_like(v, none)
         if i:                                        # the first picture shows 0:0
@@ -184,6 +197,15 @@ def decode(sim, need: float, finals):
             left[1:], right[:, 1:] = v[-1][:-1] - step, v[-1][:, :-1] - step
             back[i] = np.where(left >= right, 1, 2)
             new[0] = np.maximum(left, right)
+            if several:
+                over = v[-1] - ends - NEW_SET
+                before[i] = over.argmax()
+                if over.max() > new[0][0, 0]:
+                    new[0][0, 0], back[i][0, 0] = over.max(), 3
+                for a in range(5):
+                    for x, y in ((a, 5), (5, a)):
+                        if v[-1][y, x] - TURNED > new[0][x, y]:
+                            new[0][x, y], back[i][x, y] = v[-1][y, x] - TURNED, 4
         new[1:] = v[:-1]
         stay[i] = v[-1] >= v[-2]
         new[-1] = np.maximum(v[-1], v[-2])
@@ -196,16 +218,20 @@ def decode(sim, need: float, finals):
     for i in range(n - 1, -1, -1):
         path.append((int(a), int(b)))
         if age == 0:
-            a, b = (a - 1, b) if back[i][a, b] == 1 else (a, b - 1)
+            how = back[i][a, b]
+            a, b = (a - 1, b) if how == 1 else (a, b - 1) if how == 2 else np.unravel_index(before[i], end.shape) if how == 3 else (b, a)
             age = GAP - 1
         elif age < GAP - 1 or not stay[i][a, b]:
             age -= 1
     return path[::-1], end_score
 
 
-def read_board(video: Path, quad, size: tuple[int, int], finals=(), both: bool = True) -> dict:
+def read_board(video: Path, quad, size: tuple[int, int], finals=(), both: bool = True, several: bool = False) -> dict:
     """finals: possible results of the set, both: in either order. Returns
-    points [[not before, not after, left, right], ...], visible (0..1), final."""
+    points [[not before, not after, left, right], ...], visible (0..1), final
+    and the number of sets. several: there may be more than one set, and
+    finals does not count. A new set is in points as 0:0; the same score the
+    other way round means that the numbers changed places."""
     frames, q = read_frames(video, quad, size)
     finals = {f for a, b in finals for f in (((a, b), (b, a)) if both else ((a, b),))}
     drawn = templates()
@@ -224,7 +250,7 @@ def read_board(video: Path, quad, size: tuple[int, int], finals=(), both: bool =
     use, need = [drawn, drawn], FIRST
     for turn in range(5):
         fit = [np.stack([(p @ t.T).max((1, 2)) for t in tt], 1) for p, tt in zip(pic, use)]
-        path, score = decode(fit, need, finals)
+        path, score = decode(fit, need, () if several else finals, several)
         if turn == 4:
             break
         for s in (0, 1):                             # learn this board's digits from the clear frames
@@ -239,8 +265,21 @@ def read_board(video: Path, quad, size: tuple[int, int], finals=(), both: bool =
             use[s] = np.stack(new)
         need = SURE
     seen = np.array([[fit[s][i, path[i][s]] > SURE for s in (0, 1)] for i in range(len(path))])
-    points = []
+    points, last = [], len(path) - 1
+    while last and path[last] == (0, 0):         # cleared after the last set
+        last -= 1
+    path = path[:last + 1] if last else path
     for i in range(1, len(path)):
+        (a, b), (x, y) = path[i - 1], path[i]
+        if (x, y) == (0, 0) != (a, b) or (x, y) == (b, a) != (a, b):
+            both = seen[:len(path)].all(1)
+            lo, hi = i - 1, i
+            while lo > 0 and path[lo] == path[i - 1] and not both[lo]:
+                lo -= 1
+            while hi < len(path) - 1 and path[hi] == path[i] and not both[hi]:
+                hi += 1
+            points.append([lo / FPS, hi / FPS, x, y])
+            continue
         for s in (0, 1):
             if path[i][s] == path[i - 1][s]:
                 continue
@@ -251,7 +290,7 @@ def read_board(video: Path, quad, size: tuple[int, int], finals=(), both: bool =
                 y += 1
             points.append([x / FPS, y / FPS, *path[i]])
     return {"points": points, "visible": round(float(seen.mean()), 2), "final": list(path[-1]),
-            "score": round(float(score), 1)}
+            "score": round(float(score), 1), "sets": 1 + sum(p[2:] == [0, 0] for p in points)}
 
 
 def find_places(video: Path, size: tuple[int, int], duration: float, frames: int = 22) -> list[tuple[float, list]]:
@@ -366,6 +405,20 @@ def finished(a: int, b: int) -> bool:
     return max(a, b) >= 11 and abs(a - b) >= 2
 
 
+def split(points) -> list[list[list]]:
+    """The points of every set. If its last one was never turned it is added:
+    played after the one before and before the board was cleared."""
+    sets: list[list[list]] = [[]]
+    for p in [*points, [float("inf"), float("inf"), 0, 0]]:
+        if p[2:4] != [0, 0]:
+            sets[-1].append(p)
+            continue
+        if sets[-1] and (end := left_out(*sets[-1][-1][2:4])):
+            sets[-1].append([sets[-1][-1][1], p[0], *end])
+        sets.append([])
+    return sets[:-1]
+
+
 def side_of(final, results) -> str | None:
     """Which player has the left number, judged by the reported set results.
     The report may be wrong, so the nearest one counts, if it is close and
@@ -383,22 +436,33 @@ def far(final, results) -> int:
     return min((min(abs(a - x) + abs(b - y), abs(a - y) + abs(b - x)) for x, y in results), default=0)
 
 
+def misfit(res: dict, results) -> int:
+    """How far what was read is from the reported results, 0 if there are none."""
+    if res["sets"] == 1 or not results:
+        return far(res["final"], results)
+    read = [s[-1][2:4] for s in split(res["points"])]
+    return max(far(a, [b]) for a, b in zip(read, results)) if len(read) == len(results) else 99
+
+
 def plausible(res: dict, visible: float = 0.25) -> bool:
-    """Read without knowing the result: does it look like a set?"""
+    """Read without knowing the result: does it look like a set (or several)?"""
     pts = res["points"]
-    if res["visible"] < visible or max(res["final"]) < 9:
+    if res["visible"] < visible or res["sets"] == 1 and max(res["final"]) < 9:
         return False
     seen = [p[1] for p in pts]                           # points need time: not five within 15 s
-    return sum(b - a < 15 for a, b in zip(seen, seen[4:])) <= 1
+    return sum(b - a < 15 for a, b in zip(seen, seen[4:])) <= res["sets"]
 
 
-def try_board(video: Path, quad, size: tuple[int, int], finals=(), visible: float = 0.25) -> dict | None:
+def try_board(video: Path, quad, size: tuple[int, int], finals=(), visible: float = 0.25, several: bool = False) -> dict | None:
     """What the board at this place shows, or None if that is not a set. The
     reported result is taken if it fits the pictures almost as well, e.g.
-    because the last point is hidden; otherwise the board is right."""
-    res = read_board(video, quad, size)
+    because the last point is hidden; otherwise the board is right. several:
+    the video may hold more than one set."""
+    res = read_board(video, quad, size, several=several)
     if not plausible(res, visible):
         return None
+    if res["sets"] > 1:
+        return {"quad": quad, **res}
     a, b = res["final"]
     more = [f for x, y in finals for f in ((x, y), (y, x)) if f[0] >= a and f[1] >= b]     # never fewer points
     if more and (a, b) not in more:
@@ -408,17 +472,17 @@ def try_board(video: Path, quad, size: tuple[int, int], finals=(), visible: floa
     return {"quad": quad, **res}
 
 
-def find_board(video: Path, size: tuple[int, int], duration: float, finals=()) -> dict | None:
+def find_board(video: Path, size: tuple[int, int], duration: float, finals=(), several: bool = False) -> dict | None:
     """Search the whole picture for a scoreboard and read it. A place that
     does not fit the reported result is only taken if no other one does."""
     other = None
     for score, quad in find_places(video, size, duration)[:3]:
         if score < 0.5:
             break
-        if res := try_board(video, fit_size(video, quad, size), size, finals):
-            if far(res["final"], finals) <= 3:
+        if res := try_board(video, fit_size(video, quad, size), size, finals, several=several):
+            if misfit(res, finals) <= 3:
                 return res
-            other = other or (res if finished(*res["final"]) else None)
+            other = other or (res if res["sets"] > 1 or finished(*res["final"]) else None)
     return other
 
 
@@ -426,7 +490,9 @@ if __name__ == "__main__":
     from ttcut import probe_video
     corners = [tuple(float(x) for x in a.split(",")) for a in sys.argv[2:6]]
     res = [tuple(int(x) for x in a.split(":")) for a in sys.argv[6:]]
-    r = read_board(Path(sys.argv[1]), corners, probe_video(Path(sys.argv[1]))[:2], res)
-    print(f"{len(r['points'])} Punkte bis {r['final'][0]}:{r['final'][1]}, Ziffern {r['visible']:.0%} der Zeit lesbar")
-    for a, b, x, y in r["points"]:
-        print(f"  {x}:{y}  zwischen {a:.1f} und {b:.1f} s")
+    r = read_board(Path(sys.argv[1]), corners, probe_video(Path(sys.argv[1]))[:2], res, several=not res)
+    for n, pts in enumerate(split(r["points"]), 1):
+        print(f"Satz {n}: {len(pts)} Punkte bis {pts[-1][2]}:{pts[-1][3]}" if pts else f"Satz {n}: kein Punkt")
+        for a, b, x, y in pts:
+            print(f"  {x}:{y}  zwischen {a:.1f} und {b:.1f} s")
+    print(f"Ziffern {r['visible']:.0%} der Zeit lesbar")

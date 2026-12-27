@@ -9,6 +9,9 @@ What can be seen, from reliable to vague:
            missed rally shifts the pattern and can be found.
   winner   who won the rally. The ball tells it best (ball.py), the poses
            after the rally hardly.
+  board    a scoreboard in the hall read by board.py in a video with several
+           sets: how many points every set had and who won them. Which side
+           its left number belongs to is seen from the winners.
 
 `solve_match` looks for the course of the whole match that obeys the rules and
 fits all of this best. "near" and "far" are the first and second side of the
@@ -33,6 +36,11 @@ COUNT_DOUBT = 3.0                # log likelihood: another number of points fits
 REPORT_DOUBT = 7.0               # log likelihood: how much worse a reported result may fit before it is doubted
 GOES_ON = 3.0                    # s: a longer pause within a rally is none, what follows is a false alarm
 BY_HAND, STAND = 200.0, 400.0     # log likelihood: a winner / a score given by hand is only ignored if it is impossible
+SHOWN = 30.0                     # the same for a score read from the scoreboard: more than anything seen, less than what is set by hand
+NOT_PAIRED, LATE = 10.0, 30.0    # cost of a rally without a point on the board or the other way round; s an umpire may take to turn it
+OTHER_WAY = 6.0                  # log odds: an umpire who changes the numbers after every set (or never) forgets it in one
+TOLD, REPORTED = 12.0, 40.0      # log odds: whose number is the left one, by a winner set by hand / by the reported result of the set
+SIDE_DOUBT = 10.0                # log odds: less is not enough in the deciding set, there the umpire may do anything
 CAMERA_MOVED = 4.0               # log odds from the serves: camera at the other end (one match: 10 to 11), not a missing set (up to 1.8)
 POSE_TOO = 0.3                   # weight of the poses for who won a rally in which the ball was not seen
 ENDS_GAP = 0.15                  # jerseys: how much more alike the same ends must look than changed ends
@@ -50,6 +58,8 @@ class Rally:
     before: tuple[int, int] | None = None  # set by hand: x:y before this rally, a rally in between may be missing
     after: tuple[int, int] | None = None   # set by hand: x:y at the end of the set, this is its last rally in the video
     begins: tuple[int, int] | None = None  # set by hand: x:y before this rally, the first one of the set in the video
+    shown: tuple[int, int] | None = None   # on the scoreboard: x:y after this rally
+    led: tuple[int, int] | None = None     # and before it, where points were turned for which no rally was seen
     real: float | None = None    # log odds: a rally begins here at all (None: certain, else it may go on from the one before)
 
 
@@ -99,7 +109,7 @@ _solved: dict = {}               # results of solve_set: a correction changes on
 def solve_set(rallies: list[Rally], first_far: bool, decider: bool = False, swapped: bool = False,
               results=None, let: float = LET, missed: float = MISSED) -> dict[str, SetScore]:
     """best_course, remembered."""
-    key = (tuple((r.serve, r.winner, r.ends, r.fixed, r.score, r.before, r.after, r.begins, r.real) for r in rallies), first_far, decider, swapped,
+    key = (tuple((r.serve, r.winner, r.ends, r.fixed, r.score, r.before, r.after, r.begins, r.shown, r.led, r.real) for r in rallies), first_far, decider, swapped,
            tuple(map(tuple, results or ())), let, missed)
     if key not in _solved:
         if len(_solved) > 1000:
@@ -113,7 +123,7 @@ def best_course(rallies: list[Rally], first_far: bool, decider: bool = False, sw
     """The best course of one set for each winner, {"x": ..., "y": ...}.
     swapped: x is player B. results: allowed scores (x, y), default all."""
     n = len(rallies)
-    size = (max(max(r) for r in results) if results else max(11, (n + 6) // 2 + 2, *(max(s) + 3 for r in rallies for s in (r.score, r.before, r.after, r.begins) if s))) + 1
+    size = (max(max(r) for r in results) if results else max(11, (n + 6) // 2 + 2, *(max(s) + 3 for r in rallies for s in (r.score, r.before, r.after, r.begins, r.shown, r.led) if s))) + 1
     c_let, c_miss, half = math.log(let), math.log(missed), math.log(0.5)
 
     def steps(i: int, x: int, y: int):
@@ -156,7 +166,8 @@ def best_course(rallies: list[Rally], first_far: bool, decider: bool = False, sw
             to = (i, x, y)
             if i > node[0]:
                 r = rallies[node[0]]
-                p -= STAND * ((r.score not in (None, (x, y))) + (r.before not in (None, node[1:])))
+                p -= STAND * ((r.score not in (None, (x, y))) + (r.before not in (None, node[1:]))) + SHOWN * (
+                    (r.shown not in (None, (x, y))) + (r.led not in (None, node[1:])))
             if best[node] + p > best.get(to, INF):
                 best[to], back[to] = best[node] + p, node
             a, b = total[node] + p, total.get(to, INF)
@@ -362,9 +373,94 @@ def read_breaks(video: Path) -> dict[float, bool]:
 
 
 def by_hand(videos) -> dict:
-    """Everything entered by hand, as guess() wants it."""
+    """Everything entered by hand, and the scoreboards that were read, as guess() wants it."""
     return {name: {(v, t): x for v in videos for t, x in read(v).items()}
-            for name, read in (("fixed", read_winners), ("scores", read_scores), ("begins", read_begins), ("breaks", read_breaks))}
+            for name, read in (("fixed", read_winners), ("scores", read_scores), ("begins", read_begins), ("breaks", read_breaks))} | {
+                "boards": read_boards(videos)}
+
+
+def read_boards(videos) -> dict[Path, dict]:
+    """The scoreboards read in videos with several sets: {video: board}. One
+    with a single set is no evidence but the score itself (points_from_boards)."""
+    from review import BOARD_VERSION, board_path
+    out = {}
+    for v in videos:
+        try:
+            b = json.loads(board_path(v).read_text(encoding="utf-8"))
+            if b.get("version") == BOARD_VERSION and b.get("sets", 1) > 1 and b["points"]:
+                out[v] = b
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+    return out
+
+
+def pair_up(rallies: list[tuple], points: list) -> list[tuple[int, int]]:
+    """Which rally (start, end) belongs to which point of the board, both in order:
+    [(rally, point)]. The umpire may turn the number long after the rally,
+    even during the next one: the usual delay of this video costs nothing."""
+    def lag(r, p) -> float:
+        return p[0] - r[1] if p[0] > r[1] else min(0.0, p[1] - r[1])
+
+    def best(usual: float) -> list[tuple[int, int]]:
+        n, m = len(rallies), len(points)
+        cost, how = [[NOT_PAIRED * (i + j) for j in range(m + 1)] for i in range(n + 1)], [[2] * (m + 1) for _ in range(n + 1)]
+        for i in range(1, n + 1):
+            how[i][0], r = 1, rallies[i - 1]
+            for j in range(1, m + 1):
+                a, b = cost[i - 1][j] + NOT_PAIRED, cost[i][j - 1] + NOT_PAIRED
+                cost[i][j], how[i][j] = (a, 1) if a < b else (b, 2)
+                p = points[j - 1]
+                if p[1] >= r[0] + 1 and p[0] - r[1] <= LATE:
+                    c = cost[i - 1][j - 1] + min(NOT_PAIRED - 1, abs(lag(r, p) - usual) / 2)
+                    if c <= cost[i][j]:
+                        cost[i][j], how[i][j] = c, 3
+        out, i, j = [], n, m
+        while i and j:
+            if how[i][j] == 3:
+                out.append((i - 1, j - 1))
+            i, j = i - (how[i][j] != 2), j - (how[i][j] != 1)
+        return out[::-1]
+
+    out = best(0.0)
+    for _ in range(2):
+        late = sorted(lag(rallies[i], points[j]) for i, j in out)
+        if len(late) < 4:
+            break
+        out = best(max(0.0, late[len(late) // 2]))
+    return out
+
+
+def board_fits(board: dict, rallies: list[tuple]) -> tuple[bool, int, dict[int, int], list[tuple[int, list]]]:
+    """Does a scoreboard that was read belong to these rallies (start, end) of
+    its video? Returns that, how many rallies and points are left over, which
+    point belongs to which rally and the points as (number of the set, point)."""
+    from board import split
+    points = [(n, p) for n, s in enumerate(split(board["points"])) for j, p in enumerate(s)
+              if not j or sum(p[2:4]) != sum(s[j - 1][2:4])]                       # without numbers that changed places
+    pairs = pair_up(rallies, [p for _, p in points])
+    off = len(rallies) + len(points) - 2 * len(pairs)
+    return board["visible"] >= 0.25 and off <= max(3, 0.3 * len(pairs)), off, dict(pairs), points
+
+
+def leads_to(shown: tuple[int, int], result: tuple[int, int]) -> bool:
+    """Can a set that ended with this result have had these last numbers on
+    the board? The very last points are often not turned any more."""
+    return all(a <= b for a, b in zip(shown, result)) and sum(result) - sum(shown) <= 3
+
+
+def left_numbers(votes: list[float]) -> tuple[list[bool], list[float], float]:
+    """Does the left number of the board belong to the player who starts the
+    set near? votes: log odds of every set from the winners of its rallies.
+    Umpires change the numbers after every set like the players, or never:
+    another order only if a set clearly says so. Returns also how sure every
+    set is and how well it all fits."""
+    n = len(votes)
+    orders = [[first ^ (every and k % 2 == 1) for k in range(n)] for first in (True, False) for every in (False, True)]
+    fits = {}
+    for way in itertools.product((True, False), repeat=n):
+        fits[way] = sum(v if left else -v for v, left in zip(votes, way)) - OTHER_WAY * min(sum(a != b for a, b in zip(way, o)) for o in orders)
+    best = max(fits, key=fits.get)
+    return list(best), [fits[best] - max(f for w, f in fits.items() if w[k] != best[k]) for k in range(n)], fits[best]
 
 
 def write_by_hand(video: Path, winners: dict[float, str], scores: dict[float, tuple[int, int]],
@@ -702,15 +798,17 @@ def join(rallies: list[Rally], s: SetScore) -> list[tuple[float, float, float | 
 
 def guess(parts: list[Part], p, zones: dict | None, best_of: int = 5, results=None, first_server: str | None = None,
           fixed: dict | None = None, one_set_per_video: bool = False, names=("oben", "unten"), log=print, scores: dict | None = None,
-          begins: dict | None = None, breaks: dict | None = None) -> dict:
+          begins: dict | None = None, breaks: dict | None = None, boards: dict | None = None) -> dict:
     """Score of a match from its rallies. results: real set scores (top,
     bottom); first_server: "top"/"bottom"; fixed: {(video, start): "near" /
     "far" / "none"} points set by hand; scores: {(video, time): (x, y)} the
     score at this time, set by hand (x: who starts the set near); begins: the
     same for the score at the first rally of a set; breaks: {(video, time):
-    whether a set begins there}, parts are already divided so. Returns the sets with everything a
+    whether a set begins there}, parts are already divided so; boards: what a
+    scoreboard in the hall showed, see read_boards(). Returns the sets with everything a
     scoreboard needs, and what does not add up."""
     from ball import read_ball, winners
+    from board import split
     from ttcut import fmt_time, load_detector, poses_path, read_csv, starts_by_hand
     parts = list(parts)
     det = load_detector(p.detector)
@@ -744,7 +842,7 @@ def guess(parts: list[Part], p, zones: dict | None, best_of: int = 5, results=No
         it. If that one ended long before, the rally it was entered for was
         taken out: then it is the score before the next one."""
         for r in (r for s in sets for r in s):
-            r.score = r.before = r.after = r.begins = None
+            r.score = r.before = r.after = r.begins = r.shown = r.led = None
         for (fv, t), xy in sorted((scores or {}).items(), key=lambda o: o[0][1]):
             before = [(r, s) for q, s in zip(parts, sets) if q.video == fv for r in s if r.start < t - 0.05]
             if not before:
@@ -760,8 +858,56 @@ def guess(parts: list[Part], p, zones: dict | None, best_of: int = 5, results=No
             near = [s[0] for q, s in zip(parts, sets) if q.video == fv and s and abs(s[0].start - t) < 5]
             if near:
                 min(near, key=lambda r: abs(r.start - t)).begins = tuple(xy)
+        for v in shown:
+            compare(v, sets)
+
+    def compare(v: Path, sets: list[list[Rally]]) -> dict:
+        """What the scoreboard in this video says about the rallies of its sets."""
+        mine = [(k, s) for k, (q, s) in enumerate(zip(parts, sets)) if q.video == v]
+        votes, told, off = [], [], 0
+        for (k, s), pts in zip(mine, shown[v]):
+            x = y = 0                                # as if the left number belonged to the player who starts the set near
+            course, turned = [], False               # turned: the umpire changed the numbers in the deciding set
+            for p in pts:
+                if x + y == p[2] + p[3]:
+                    turned = not turned
+                else:
+                    a, b = (p[3], p[2]) if turned else (p[2], p[3])
+                    course.append((p, (a, b), (a > x) ^ (k + 1 == best_of and max(x, y) >= 5)))
+                    x, y = a, b
+            pairs = pair_up([(r.start, r.end) for r in s], [c[0] for c in course])
+            off += len(s) + len(course) - 2 * len(pairs)
+            odds, vote = {"near": TOLD, "far": -TOLD, "none": 0.0}, 0.0
+            for i, j in pairs:
+                (a, b), near = course[j][1:]
+                vote += (1 if near else -1) * odds.get(s[i].fixed, max(-3.0, min(3.0, s[i].winner)))
+                if s[i].score and a != b:            # typed in or seen to be right
+                    vote += TOLD * ((s[i].score == (a, b)) - (s[i].score == (b, a)))
+            votes.append(vote)
+            told.append((s, course, pairs))
+        ways = [votes]
+        if results and len(results) == len(parts):   # the reported result tells it, but not who began the match near
+            ways = []
+            for a_top in (True, False):
+                ways.append(list(votes))
+                for o, ((k, _), (_, course, _)) in enumerate(zip(mine, told)):
+                    x_top = a_top ^ (k % 2 == 1) ^ (k in opposite)
+                    want, end = tuple(results[k]) if x_top else tuple(results[k])[::-1], course[-1][1] if course else (0, 0)
+                    ways[-1][o] += REPORTED * (leads_to(end, want) - leads_to(end, want[::-1]))
+        left, sure = max(map(left_numbers, ways), key=lambda w: w[2])[:2]
+        if mine[-1][0] + 1 == best_of:               # at 2:2 nothing tells whether the umpire changed the numbers
+            sure[-1] = 2 * abs(votes[-1]) if len(ways) == 1 or max(abs(a[-1] - votes[-1]) for a in ways) < 1 else 99.0
+        for (s, course, pairs), x_left in zip(told, left):
+            at = dict(pairs)
+            for i, j in pairs:
+                s[i].shown = course[j][1] if x_left else course[j][1][::-1]
+                if j and (not i or at.get(i - 1, j) < j - 1):
+                    s[i].led = course[j - 1][1] if x_left else course[j - 1][1][::-1]
+        return {"off": off, "pairs": sum(len(q[2]) for q in told), "sure": sure, "sets": [k for k, _ in mine]}
 
     sets = [evidence(q.video, q.spans) for q in parts]
+    shown: dict[Path, list] = {}                     # [points of every set] of the scoreboards that are used
+    opposite: set[int] = set()                       # sets filmed from the other end of the table
     stands(sets)
 
     def see_ends() -> float | None:
@@ -793,11 +939,45 @@ def guess(parts: list[Part], p, zones: dict | None, best_of: int = 5, results=No
             parts = [Part(flat[g[0]][0].video, [(flat[i][1].start, flat[i][1].end) for i in g], flat[g[0]][0].reviewed) for g in group]
             sets = [[flat[i][1] for i in g] for g in group]
             stands(sets)
+    said = {}                                        # what became of the scoreboards, for the review page
+    for v, b in (boards or {}).items() if not one_set_per_video else ():
+        flat = [(q, r) for q, s in zip(parts, sets) for r in s]
+        mine = [i for i, (q, _) in enumerate(flat) if q.video == v]
+        fits, off, at, points = board_fits(b, [(flat[i][1].start, flat[i][1].end) for i in mine])
+        said[str(v)] = {"used": False, "points": len(points), "off": off}
+        if not fits:
+            continue
+        # a rally without a point belongs to the next set if the board had been cleared, or was being cleared
+        clear = [p[0] for p in b["points"] if p[2:4] == [0, 0]]
+        number, last = [], 0
+        for j, i in enumerate(mine):
+            to = next((points[at[o]][0] for o in range(j, len(mine)) if o in at), len(clear))
+            last = to if j in at else min(to, max(last, sum(t < flat[i][1].start for t in clear)))
+            number.append(last)
+        other = [i for i, (q, _) in enumerate(flat) if q.video != v]
+        cuts = {v: [[i for i, k in zip(mine, number) if k == m] for m in range(len(clear) + 1)]}
+        for i in other:
+            cuts.setdefault(flat[i][0].video, [])
+        first = 0
+        for q, s in zip(parts, sets):
+            if q.video != v:
+                cuts[q.video].append(list(range(first, first + len(s))))
+            first += len(s)
+        group = [g for w in videos for g in cuts.get(w, [])]
+        if not all(group) or not respected(group):
+            continue
+        shown[v] = split(b["points"])
+        said[str(v)]["used"] = True
+        if [len(g) for g in group] != [len(s) for s in sets]:
+            note(None, f"{v.name}: Sätze nach der Anzeigetafel eingeteilt", bad=False)
+        parts = [Part(flat[g[0]][0].video, [(flat[i][1].start, flat[i][1].end) for i in g], flat[g[0]][0].reviewed) for g in group]
+        sets = [[flat[i][1] for i in g] for g in group]
+        stands(sets)
     n = len(sets)
     if gap and n % 2 and change_inside(sets[-1]) is not None and n >= 3 and n != best_of:
         note(None, f"Seitenwechsel im {n}. Satz: gerechnet wird mit Best of {n} statt {best_of}")
         best_of = n
-    opposite: set[int] = set()                     # sets filmed from the other end of the table
+        stands(sets)
     top_first = None if first_server not in ("top", "bottom") else first_server == "top"
 
     def solve(with_ends: bool, first_far=None) -> dict:
@@ -854,6 +1034,8 @@ def guess(parts: list[Part], p, zones: dict | None, best_of: int = 5, results=No
         if q.reviewed:                           # only what is inside the rallies corrected by hand
             found = [f for f in found if any(s <= f[0] < e for s, e in q.spans)]
         divided.append(evidence(v, found or q.spans, whole=False))
+    for v in shown:
+        compare(v, divided)
     if any(q.reviewed for q in parts):           # these stay as they are, but some may be worth a look
         kept, sets = sets, divided
         m = solve(False)
@@ -899,7 +1081,14 @@ def guess(parts: list[Part], p, zones: dict | None, best_of: int = 5, results=No
 
     # 2. what still does not add up
     out = {"version": VERSION, "best_of": best_of, "first_far": m["first_far"], "a_is_top": m.get("a_is_top"), "ends_clear": gap, "sets": []}
-    if not (results and len(results) == n):
+    for v in shown:
+        c = compare(v, sets)
+        for k, sure in zip(c["sets"], c["sure"]):
+            if sure < (SIDE_DOUBT if k + 1 == best_of else COUNT_DOUBT):
+                note(k, "Nicht klar, wem hier die linke Zahl der Anzeigetafel gehört, der Satz kann genau andersherum ausgegangen sein. "
+                        "Bitte bei einem Ballwechsel angeben, wer ihn gewonnen hat", sets[k][0].start)
+    out["boards"] = said
+    if not (results and len(results) == n) and {q.video for q in parts} != set(shown):
         note(None, "Ohne Satzergebnisse ist geraten, wer die Sätze gewonnen hat; die Zahl der Punkte kommt aus den Aufschlägen")
     for v in videos:
         if not won[v] and (d := read_ball(v)):

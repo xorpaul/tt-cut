@@ -1280,6 +1280,7 @@ def review(videos: list[Path], p: Params, zones: dict, training: Path, expected:
                       "done": bool(old and old["done"]), "points": pts, "threshold": th,
                       "names": list(names), "colors": list(colors), "need_board": need_board, "size": (small, 2 * round(h * small / w / 2)),
                       "results": [expected[videos.index(v)]] if len(expected) == len(videos) else expected,
+                      "one_set": len(expected) == len(videos),
                       "scores": [[round(r["t"], 2), round(r["score"], 3)] for r in rows],
                       "doubtful": doubtful(rows, phases, th) if det else []})
 
@@ -1763,8 +1764,10 @@ def points_from_boards(plans: list[SetPlan], expected: list[tuple[int, int]]) ->
         except (ValueError, KeyError, TypeError) as e:
             problems.append(f"{name}: {board_path(plan.video).name} ist beschädigt ({e}), Tafel bitte neu markieren")
             continue
-        if sum(p.video == plan.video for p in plans) > 1:
-            problems.append(f"{name}: mehrere Sätze in einem Video, die Tafel wird nur bei einem Satz pro Video gelesen")
+        if board.get("sets", 1) > 1:             # these count in points.guess(), together with the rallies
+            problems.append(f"{name}: Die Tafel zeigt {board['sets']} Sätze, sie passen nicht zu den Ballwechseln")
+        elif sum(p.video == plan.video for p in plans) > 1:
+            problems.append(f"{name}: Im Video sind mehrere Sätze, auf der Tafel wurde nur einer gelesen")
         elif left is None:
             problems.append(f"{name}: In „Schnitt prüfen…“ auswählen, wer links auf der Tafel steht")
         elif len(pts) != len(plan.rallies):
@@ -1835,11 +1838,17 @@ def jerseys(g: dict, p: Params, zones: dict) -> dict:
 def plans_from_guess(plans: list[SetPlan], g: dict, p: Params, reviewed: set[Path]) -> list[SetPlan]:
     """One plan per guessed set and one rally per point, as the scoreboard
     needs it. What is cut stays the same."""
+    inside = lambda s, e, segs: sum(max(0.0, min(e, b) - max(s, a)) for a, b in segs) > (e - s) / 2
+    seen = [[(pt["start"], pt["end"]) for pt in q["points"] if pt["start"] is not None] for q in g["sets"]]
+    # as many sets does not mean the same sets: the changes of ends can divide the match elsewhere than the pauses
+    same = len(g["sets"]) == len(plans) and all(
+        pl.video == Path(q["video"]) and all(inside(*r, pl.segments) for r in (rs[0], rs[-1]))
+        for pl, q, rs in zip(plans, g["sets"], seen))
     out = []
     for n, q in enumerate(g["sets"]):
         video = Path(q["video"])
-        times = [t for pt in q["points"] if pt["start"] is not None for t in (pt["start"], pt["end"])]
-        if len(g["sets"]) == len(plans):
+        times = [t for r in seen[n] for t in r]
+        if same:
             segs = plans[n].segments
         else:                                     # divided differently: by the middle of every clip
             mine = [(min(t["start"] for t in o["points"] if t["start"] is not None), k) for k, o in enumerate(g["sets"])
@@ -1851,7 +1860,7 @@ def plans_from_guess(plans: list[SetPlan], g: dict, p: Params, reviewed: set[Pat
             if pt["start"] is not None:
                 s, e = pt["start"], pt["end"]
                 last = e                          # points.py gives the end without the padding
-                if sum(max(0.0, min(e, b) - max(s, a)) for a, b in segs) <= (e - s) / 2:
+                if not inside(s, e, segs):
                     print(f"{video.name}: der Ballwechsel bei {fmt_time(s)} zählt als Punkt, fehlt aber im Schnitt", file=sys.stderr)
                 rallies.append((s, last))
             else:
@@ -2802,27 +2811,36 @@ def cut_or_run(args, default_csv) -> None:
     sets = g = None
     if match and not match.sets:                 # no points given: from the scoreboard in the hall
         sets, problems = points_from_boards(plans, expected)
-        for n, (plan, seq) in enumerate(zip(plans, sets), 1):
+
+        def from_board(n: int, seq: str, count: int) -> None:
+            t, b = seq.count("T"), seq.count("B")
+            off = len(expected) == count and (t, b) != tuple(expected[n - 1])
+            print(f"Satz {n}: Spielstand von der Anzeigetafel, {t}:{b}"
+                  + (f" (im Spielbericht {expected[n - 1][0]}:{expected[n - 1][1]}, es gilt die Tafel)" if off else ""),
+                  file=sys.stderr)
+        for n, seq in enumerate(sets, 1):
             if seq:
-                t, b = seq.count("T"), seq.count("B")
-                off = len(expected) == len(plans) and (t, b) != tuple(expected[n - 1])
-                print(f"Satz {n}: Spielstand von der Anzeigetafel, {t}:{b}"
-                      + (f" (im Spielbericht {expected[n - 1][0]}:{expected[n - 1][1]}, es gilt die Tafel)" if off else ""),
-                      file=sys.stderr)
-        if problems and args.guess_points:
+                from_board(n, seq, len(plans))
+        from points import read_boards
+        several = read_boards({pl.video for pl in plans})    # several sets in one video: the rallies tell which point is which
+        if problems and (args.guess_points or all(pl.video in several for pl, q in zip(plans, sets) if not q)):
             with Step("Punkte schätzen", note="ohne Ball" if args.no_ball else "mit Ball"):
                 g = guess_points(plans, p, {} if p.detector else load_zones(args.zones), reviewed, expected,
                                  match.best_of, match.first_server, one_set_per_video, (match.top, match.bottom),
                                  ball=None if args.no_ball else args.hwaccel)
-            if g["sets"]:
+            several = {v for v in several if g.get("boards", {}).get(str(v), {}).get("used")}
+            if g["sets"] and (args.guess_points or all(pl.video in several for pl, q in zip(plans, sets) if not q)):
                 read = {pl.video: (pl, q) for pl, q in zip(plans, sets) if q}    # a scoreboard that was read counts
                 guessed = plans_from_guess(plans, g, p, reviewed)
                 sets = [read[pl.video][1] if pl.video in read else q["seq"] for pl, q in zip(guessed, g["sets"])]
                 plans = [read[pl.video][0] if pl.video in read else pl for pl in guessed]
                 problems = []
-                print("Scoreboard: Spielstand geschätzt für Satz " + ", ".join(
-                    str(n) for n, pl in enumerate(plans, 1) if pl.video not in read)
-                    + ". Wer einen Ballwechsel gewonnen hat, ist nicht sicher; korrigieren in „Schnitt prüfen…“ mit G", file=sys.stderr)
+                for n, (pl, q) in enumerate(zip(plans, sets), 1):
+                    if pl.video in several:
+                        from_board(n, q, len(sets))
+                if guessed := [str(n) for n, pl in enumerate(plans, 1) if pl.video not in read and pl.video not in several]:
+                    print("Scoreboard: Spielstand geschätzt für Satz " + ", ".join(guessed)
+                          + ". Wer einen Ballwechsel gewonnen hat, ist nicht sicher; korrigieren in „Schnitt prüfen…“ mit G", file=sys.stderr)
         if problems and not getattr(args, "dry_run", False):
             sys.exit("Scoreboard nicht möglich:\n  " + "\n  ".join(problems))
         for pr in problems:
