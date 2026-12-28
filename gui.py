@@ -2283,14 +2283,36 @@ def main() -> None:
         fs.bind("<Destroy>", lambda e: v["youtube_limit"].trace_remove("write", limit_trace) if e.widget is fs else None)
         new_limit()
 
+        def by_hand(vid: str, image_file: Path, playlist: str = ""):
+            """The Google project has no quota for thumbnails: YouTube Studio and the folder of the picture side by side."""
+            import youtube
+            image_file = image_file.resolve()
+            webbrowser.open(youtube.studio_url(vid))
+            root.clipboard_clear()
+            root.clipboard_append(str(image_file))
+            try:
+                if sys.platform == "win32":
+                    subprocess.Popen(f'explorer /select,"{image_file}"')     # one string: explorer has its own quoting
+                else:
+                    subprocess.Popen(["xdg-open", str(image_file.parent)])
+            except OSError:
+                pass                                         # the path is in the message and the clipboard
+            messagebox.showinfo("Vorschaubild", "Dein Google-Projekt hat kein Kontingent für Vorschaubilder, deshalb nimmt YouTube es nur "
+                                "von Hand an. YouTube Studio und der Ordner mit dem Bild sind geöffnet:\n\n"
+                                "In YouTube Studio bei „Thumbnail“ auf „Datei hochladen“ klicken und dieses Bild wählen (der Pfad ist "
+                                f"schon kopiert, im Dateidialog einfügen):\n{image_file}"
+                                + (f"\n\nDort auch die Playlist „{playlist}“ auswählen." if playlist else "")
+                                + "\n\nDanach „Speichern“.", parent=win)
+
         def only_thumbnail():
             """For a video that is on YouTube already, so that it need not be uploaded again."""
             import youtube
             from tkinter import simpledialog
             if up["busy"]:
                 return
+            image_file = Path(picture.get().strip() or "?")
             try:
-                image = Path(picture.get().strip() or "?").read_bytes()
+                image = image_file.read_bytes()
             except OSError:
                 messagebox.showinfo("Vorschaubild", "Bitte zuerst oben ein Vorschaubild erstellen oder auswählen.", parent=win)
                 return
@@ -2311,11 +2333,13 @@ def main() -> None:
             up_lbl.configure(text="Vorschaubild wird gesetzt …")
 
             def send():
-                error = ""
+                error, no_quota = "", False
                 try:
                     youtube.set_thumbnail(vid, image, client, lambda: up["stop"])
                 except youtube.Cancelled:
                     return                                   # the window was closed
+                except youtube.NoQuota as e:
+                    error, no_quota = str(e), True
                 except Exception as e:  # noqa: BLE001
                     error = str(e)
                 q.put(("line", f"Vorschaubild nicht gesetzt: {error}" if error else "Vorschaubild gesetzt: " + youtube.studio_url(vid)))
@@ -2324,7 +2348,9 @@ def main() -> None:
                     for b, was in ((up_btn, before), (pic_btn, "normal"), (list_btn, "normal")):
                         b.configure(state=was)
                     up_lbl.configure(text="Vorschaubild nicht gesetzt." if error else "Vorschaubild gesetzt.")
-                    if error:
+                    if no_quota:
+                        by_hand(vid, image_file)
+                    elif error:
                         messagebox.showwarning("Vorschaubild", f"YouTube hat das Vorschaubild nicht angenommen.\n\n{error}", parent=win)
                     else:
                         webbrowser.open(youtube.studio_url(vid))
@@ -2384,10 +2410,10 @@ def main() -> None:
             except ValueError as e:
                 messagebox.showerror("Hochladen", str(e), parent=win)
                 return
-            image = None
+            image, image_file = None, Path(picture.get().strip())
             if picture.get().strip():
                 try:
-                    image = Path(picture.get().strip()).read_bytes()
+                    image = image_file.read_bytes()
                 except OSError:
                     messagebox.showerror("Hochladen", "Das Vorschaubild gibt es nicht. Bitte neu erstellen oder das Feld "
                                          "leeren.", parent=win)
@@ -2420,7 +2446,7 @@ def main() -> None:
                 post(show)
 
             def send():
-                vid, no_picture = None, ""
+                vid, no_picture, no_quota, no_list_entry = None, "", False, False
                 try:
                     vid = youtube.upload(path, head, text, client, progress, lambda: up["stop"],
                                          limit=lambda: up["limit"])
@@ -2431,12 +2457,14 @@ def main() -> None:
                             msg += "\nVorschaubild gesetzt"
                         except Exception as e:  # noqa: BLE001 - the video is there all the same
                             no_picture = str(e) or "abgebrochen"
+                            no_quota = isinstance(e, youtube.NoQuota)
                             msg += f"\nVorschaubild nicht gesetzt: {no_picture}"
                     if target:
                         try:
                             youtube.add_to_playlist(vid, target[0], client, lambda: up["stop"])
                             msg += f"\nPlaylist: {target[1]}"
                         except Exception as e:  # noqa: BLE001
+                            no_list_entry = True
                             msg += f"\nNicht in die Playlist „{target[1]}“ eingetragen: {e}"
                 except youtube.Cancelled:
                     msg = "Upload abgebrochen."
@@ -2454,6 +2482,9 @@ def main() -> None:
                         paint_bars(True, bar)
                         up_btn.configure(state="disabled")          # not twice
                         up["link"] = youtube.studio_url(vid)
+                        if no_quota:                                # opens YouTube Studio itself
+                            by_hand(vid, image_file, target[1] if no_list_entry else "")
+                            return
                         webbrowser.open(up["link"])
                         if no_picture:
                             messagebox.showwarning("Vorschaubild", "Das Video ist hochgeladen, aber YouTube hat das Vorschaubild nicht "

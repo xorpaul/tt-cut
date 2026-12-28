@@ -111,14 +111,26 @@ def load_client(path: Path) -> dict:
         raise RuntimeError(f"{path} ist keine Zugangsdatei vom Typ „Desktop-App“ ({type(e).__name__})") from None
 
 
-def _error_text(e: urllib.error.HTTPError) -> str:
+class NoQuota(RuntimeError):
+    """The Google Cloud project may not make this call (any more today). Google gives some projects 0 a day for
+    everything but uploads, which have a quota of their own: then only YouTube Studio is left."""
+
+
+def _error(e: urllib.error.HTTPError, before: str = "", hint: str = "") -> RuntimeError:
+    """The answer of YouTube as an exception to raise; the hint is for errors other than a used up quota."""
+    reason = ""
     try:
         body = json.loads(e.read().decode("utf-8", errors="replace"))
         err = body.get("error")
         text = err.get("message") if isinstance(err, dict) else body.get("error_description") or err
+        if isinstance(err, dict):
+            reason = " ".join(str(x.get("reason")) for x in err.get("errors") or [])
     except (ValueError, AttributeError):
         text = e.reason
-    return f"{e.code}: {text}"
+    text = re.sub(r"<[^>]+>", "", str(text))                 # the quota message has a link in it
+    if e.code in (403, 429) and ("quotaExceeded" in reason or "dailyLimitExceeded" in reason or "quota" in text.lower()):
+        return NoQuota(f"{before}{e.code}: {text} (Tageskontingent des Google-Projekts aufgebraucht oder 0)")
+    return RuntimeError(f"{before}{e.code}: {text}" + (f" ({hint})" if hint else ""))
 
 
 def _token_request(client: dict, **fields) -> dict:
@@ -252,7 +264,7 @@ def upload(video: Path, title: str, description: str, client: dict, on_progress=
                 "X-Upload-Content-Length": str(total), "X-Upload-Content-Type": "video/*"}), timeout=60) as r:
             target = r.headers["Location"]
     except urllib.error.HTTPError as e:
-        raise RuntimeError("YouTube nimmt das Video nicht an, " + _error_text(e)) from None
+        raise _error(e, "YouTube nimmt das Video nicht an, ") from None
 
     def report(pos: int, count: int):
         if on_progress:
@@ -293,7 +305,7 @@ def upload(video: Path, title: str, description: str, client: dict, on_progress=
                     return vid
             except (OSError, urllib.error.URLError) as e:
                 if isinstance(e, urllib.error.HTTPError) and e.code < 500:
-                    raise RuntimeError("Upload abgebrochen, " + _error_text(e)) from None
+                    raise _error(e, "Upload abgebrochen, ") from None
                 fails += 1
                 if fails > 8:
                     raise RuntimeError(f"Upload abgebrochen, Verbindung gestört: {e}") from None
@@ -335,9 +347,10 @@ def set_thumbnail(video_id: str, picture: bytes, client: dict, cancelled=lambda:
                 return
             error = "YouTube hat das Bild nicht bestätigt"
         except urllib.error.HTTPError as e:
-            error = _error_text(e) + (f" ({THUMBNAIL_HELP[e.code]})" if e.code in THUMBNAIL_HELP else "")
+            failed = _error(e, hint=THUMBNAIL_HELP.get(e.code, ""))
             if e.code != 404 and e.code < 500:           # will not get better by waiting
-                raise RuntimeError(error) from None
+                raise failed from None
+            error = str(failed)
         except (OSError, ValueError) as e:
             error = f"Verbindung gestört: {e}"
         if wait is None:
@@ -356,7 +369,7 @@ def _api(ses: Session, path: str, body: dict | None = None) -> dict:
                 headers={"Authorization": f"Bearer {ses.access()}", "Content-Type": "application/json"}), timeout=60) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
-        raise RuntimeError(_error_text(e)) from None
+        raise _error(e) from None
 
 
 def playlists(client: dict, cancelled=lambda: False, may_login: bool = True) -> list[tuple[str, str]]:
