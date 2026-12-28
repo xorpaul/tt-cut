@@ -85,6 +85,8 @@ All notable changes to this project are documented in this file. The format is b
 - GUI: the QTTR values of league matches and the Sommer Team Cup are in the main window too, right after loading the report; the log says where they are from or why they are missing.
 - GUI: fields for the QTTR values next to the players for Firmenrunde, tournaments and free matches. They go into title, description and thumbnail (doubles: only the description) and are remembered for each player until the next day with new values.
 
+- Scoreboard in the hall: besides the Donic board (green and red points, the sets between them) two kinds with white digits are read, also by the automatic search: the black JOOLA board (narrow points far apart, the sets between them) and the green JOOLA board (points side by side, the sets outside, square digits). Which kind it is, ttcut finds out itself.
+
 ### Changed
 
 - YouTube title of matches without a report in the style of the channel: "Vereinsmeisterschaft Neureut: Finale Imran (1710) - Schmidt (1609)", last names only; the players of a doubles pair share one line in the description.
@@ -102,6 +104,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Scoreboard in the hall: a board with white digits, or with the sets outside, was read wrongly (a doubles with 11:6, 9:11, 11:6 became 4:11 and 4:1) and the wrong score was accepted. Boards read by an older version are read again.
+- Scoreboard in the hall: turning the cards back after a set could add a point that was never played. A place where only one of the two numbers changes (a set next to the points) or where the numbers go up faster than anyone can play is refused.
+- Review: very rarely the score was not worked out at the start ("partially initialized module 'typing'"), because two threads loaded their modules at the same moment.
 - Scoreboard in the hall: a mark around the whole board instead of only the numbers was read wrongly and not noticed, because a wrong reading was good enough to stop the search for the numbers. Now the numbers are always searched in and around the mark, and a place that does not look like digits is refused. Boards read before are read again when "Schnitt prüfen…" is opened.
 - A point can no longer be decided against the scoreboard: the board counts more than winners set with `G`, `1` or `2` and more than scores that were only seen. The contradicting entry is listed, and only a score typed with `+` and `−` corrects the board. When the board was hidden while both players scored, only the order of these points is left to the estimate.
 - When cutting, a scoreboard that was read but does not fit the rallies, or was read by an older version, is named in the log. Before, it was left out without a word.

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import typing  # noqa: F401 - before the threads start: dataclasses in one of them trips over it while another one is loading it
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -154,7 +155,7 @@ class Proxies:
             self.proc.wait()
 
 
-BOARD_VERSION = 5              # 4: something else in the marked area could be taken for a number
+BOARD_VERSION = 6              # 5: only coloured digits with the sets between them could be read
 
 
 def board_path(video: Path) -> Path:
@@ -246,7 +247,7 @@ class Boards:
         self.ready()
 
     def work(self) -> None:
-        from board import Stopped, find_board, halt, misfit, read_marked, try_board
+        from board import Kind, Stopped, find_board, halt, misfit, read_marked, try_board
         while True:
             with self.wake:
                 self.running = None
@@ -264,11 +265,12 @@ class Boards:
                 it = self.items[i]
                 job = it["board"]
                 job["status"] = "wird gelesen" if job["quad"] else "wird gesucht"
-                known = [o["board"]["quad"] for o in self.items if o["board"] and "points" in o["board"]]
+                known = [(o["board"]["quad"], Kind(*o["board"]["kind"])) for o in self.items if o["board"] and "points" in o["board"]]
             try:
                 small, quad, several = proxy_path(it["path"]), job["quad"], not it.get("one_set")
                 if not quad:                             # first where it stands in another video
-                    res = next((r for q in known[-1:] if (r := try_board(small, q, it["size"], it["results"], several=several))
+                    res = next((r for q, k in known[-1:] if (r := try_board(small, q, it["size"], it["results"], several=several,
+                                                                            kinds=[k, k._replace(white=not k.white)]))
                                 and misfit(r, it["results"]) <= 3), None)
                     res = res or find_board(small, it["size"], it["duration"], it["results"], several)
                 else:
