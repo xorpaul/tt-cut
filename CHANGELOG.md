@@ -89,6 +89,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- An existing output file is no longer overwritten without a word: the GUI and, in a terminal, `run` and `cut` ask first, before the analysis begins. Without a terminal they stop; `--force` overwrites without asking. One of the original videos as output file is always refused.
 - YouTube title of matches without a report in the style of the channel: "Vereinsmeisterschaft Neureut: Finale Imran (1710) - Schmidt (1609)", last names only; the players of a doubles pair share one line in the description.
 - Reading a scoreboard is about six times as fast.
 - GUI: the output file is reset to `schnitt.mp4` in the folder of the first video whenever videos are added to an empty list, and the file chooser opens in the folder of the videos. It is no longer kept with the details of the match.

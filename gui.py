@@ -604,6 +604,24 @@ def board_missing(videos: list[str]) -> list[str]:
     return [v for v in videos if not read(v)]
 
 
+def same_file(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:                                      # one of them does not exist
+        return False
+
+
+def overwrite_text(output: str) -> str | None:
+    """The question to ask before a cut if the output file is there already."""
+    path = Path(output)
+    if not path.exists():
+        return None
+    st = path.stat()
+    size = f"{st.st_size / 1e9:.1f} GB" if st.st_size >= 1e9 else f"{st.st_size / 1e6:.0f} MB"
+    return (f"{path.name} gibt es schon ({size}, vom {time.strftime('%d.%m.%Y %H:%M', time.localtime(st.st_mtime))}):\n{path.resolve().parent}\n\n"
+            "Soll die Datei überschrieben werden? Das bisherige Video ist danach weg.")
+
+
 def validate(cfg: dict, before_review: bool = False) -> list[str]:
     errs = []
     if not cfg["videos"]:
@@ -613,6 +631,8 @@ def validate(cfg: dict, before_review: bool = False) -> list[str]:
             errs.append(f"Video nicht gefunden: {v}")
     if not cfg["output"]:
         errs.append("Keine Ausgabedatei angegeben.")
+    elif any(same_file(cfg["output"], v) for v in cfg["videos"]):
+        errs.append("Die Ausgabedatei ist eines der Originalvideos. Bitte einen anderen Namen wählen.")
     if cfg.get("detector") and not Path(cfg["detector"]).is_file():
         errs.append(f"Erkennungsmodell nicht gefunden: {cfg['detector']}")
     for key in ("max_gap", "min_len", "pre", "post", "set_gap", "scoreboard_width"):
@@ -642,8 +662,8 @@ def validate(cfg: dict, before_review: bool = False) -> list[str]:
     return errs
 
 
-def build_command(cfg: dict, match_file: Path | None, dry_run: bool = False) -> list[str]:
-    """Arguments for ttcut.py run."""
+def build_command(cfg: dict, match_file: Path | None, dry_run: bool = False, overwrite: bool = False) -> list[str]:
+    """Arguments for ttcut.py run. overwrite: the user agreed to replace the output file."""
     args = [sys.executable, "-u", str(APP_DIR / "ttcut.py"), "run", *cfg["videos"],
             "-o", cfg["output"], "--zones", cfg["zones"],
             "--device", cfg["device"], "--hwaccel", cfg["hwaccel"], "--set-gap", cfg["set_gap"]]
@@ -694,6 +714,8 @@ def build_command(cfg: dict, match_file: Path | None, dry_run: bool = False) -> 
         args.append("--keep-clips")
     if dry_run:
         args.append("--dry-run")
+    elif overwrite:
+        args.append("--force")
     args.append("--events")
     return args
 
@@ -1718,6 +1740,16 @@ def main() -> None:
         review_btn.configure(state="disabled" if on else "normal")
         stop_btn.configure(state="normal" if on else "disabled")
 
+    def ask_overwrite(text: str) -> bool:
+        if root.state() == "iconic":
+            root.deiconify()
+        root.lift()
+        root.attributes("-topmost", True)                # after the review the browser is in front
+        try:
+            return messagebox.askyesno("Ausgabedatei überschreiben?", text, icon="warning", default="no", parent=root)
+        finally:
+            root.attributes("-topmost", False)
+
     def start(dry_run: bool):
         c = current()
         errs = validate(c)
@@ -1726,6 +1758,12 @@ def main() -> None:
             return
         save_settings(c)
         keep_game(c)
+        there = None if dry_run else overwrite_text(c["output"])
+        if there and not ask_overwrite(there):
+            status.configure(text="nicht geschnitten")
+            log("Nicht geschnitten: Die Ausgabedatei gibt es schon. Unter „Ausgabe“ einen anderen Namen eintragen "
+                "und „Analysieren + Schneiden“ klicken.")
+            return
         match_file = None
         if c["scoreboard"]:
             match_file = Path(c["output"]).with_suffix(".match.json")
@@ -1739,7 +1777,7 @@ def main() -> None:
             else:                       # the scoreboard may still be added elsewhere, e.g. with OBS
                 log("Titel, Beschreibung und Upload für YouTube: Knopf „YouTube…“ beim Spiel, auch später "
                     "und für ein anderes Video, z. B. aus OBS.")
-        launch([build_command(c, match_file, dry_run)], ProgressModel(c["scoreboard"] or c["logo"], dry_run), done)
+        launch([build_command(c, match_file, dry_run, bool(there))], ProgressModel(c["scoreboard"] or c["logo"], dry_run), done)
 
     def launch(cmds: list[list[str]], model, after=None):
         """Run the commands one after the other; stop at the first error.

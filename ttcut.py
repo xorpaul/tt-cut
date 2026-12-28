@@ -2495,6 +2495,7 @@ def main() -> None:
     c = sub.add_parser("cut", help="cut and join rallies of one or more analysed videos")
     c.add_argument("videos", type=Path, nargs="+")
     c.add_argument("-o", "--output", type=Path, required=True)
+    c.add_argument("--force", action="store_true", help="overwrite an existing output file without asking")
     c.add_argument("--zones", type=Path, default=Path("zones.json"), help="for --guess-points without --detector")
     c.add_argument("--keep-clips", action="store_true")
     c.add_argument("--audio", choices=["keep", "mono", "left", "right"], default="keep",
@@ -2601,6 +2602,7 @@ def main() -> None:
     r = sub.add_parser("run", help="analyze + cut in one go")
     r.add_argument("videos", type=Path, nargs="+")
     r.add_argument("-o", "--output", type=Path, required=True)
+    r.add_argument("--force", action="store_true", help="overwrite an existing output file without asking")
     r.add_argument("--zones", type=Path, default=Path("zones.json"))
     r.add_argument("--model", default="yolov8n-pose.pt")
     r.add_argument("--width", type=int, default=ANALYSIS_WIDTH)
@@ -2706,6 +2708,8 @@ def main() -> None:
         zones = load_detector(args.detector)["zones"] if args.detector else load_zones(args.zones)
         preview(args.video, zones, args.at, args.out, args.model)
     elif args.cmd in ("cut", "run"):
+        if not getattr(args, "dry_run", False):
+            check_output(args.output, args.videos, args.force, sys.stdin.isatty() and sys.stderr.isatty() and not args.events)
         base = None if args.no_debug_log else (args.debug_log or args.output.with_suffix(""))
         REP.open(base, args.events)
         env = environment_info()
@@ -2746,6 +2750,27 @@ def set_info(n: int, plan: SetPlan, expected: list, live: LiveScore | None) -> d
         st = live.states[n - 1][min(len(plan.rallies), len(live.states[n - 1]) - 1)]
         d.update(score=f"{st.top_points}:{st.bottom_points}", games=f"{st.top_games}:{st.bottom_games}")
     return d
+
+
+def check_output(output: Path, videos: list[Path], force: bool, ask: bool) -> None:
+    """Before hours of work: never write over a recording, and over any other
+    file only if the user wants it. ask: somebody sits in front of a terminal."""
+    if not output.exists():
+        return
+    if any(v.exists() and output.samefile(v) for v in videos):
+        sys.exit(f"{output} ist eines der Originalvideos und wird nicht überschrieben. Bitte eine andere Ausgabedatei angeben (-o)")
+    if force:
+        return
+    st = output.stat()
+    there = f"{output} gibt es schon ({st.st_size / 1e6:.0f} MB, vom {datetime.fromtimestamp(st.st_mtime):%d.%m.%Y %H:%M})"
+    if not ask:
+        sys.exit(f"{there}. Zum Überschreiben --force angeben, sonst eine andere Ausgabedatei (-o)")
+    try:
+        answer = input(f"{there}. Überschreiben? [j/N] ")
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() not in ("j", "ja", "y", "yes"):
+        sys.exit("Nicht überschrieben, es wurde nichts geschnitten")
 
 
 def cut_or_run(args, default_csv) -> None:
