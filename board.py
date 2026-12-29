@@ -37,6 +37,7 @@ TRUST = 20                             # the reported result may fit this much w
 LEARN = 0.05                           # a frame teaches a number only if no other one fits much better
 OTHER = 0.15                           # a picture says nothing for a number if another one fits this much better (cards turned back: 2 is a bit like 7)
 NEW_SET, NOT_SHOWN = 6.0, 2.0          # cost of a new set, and if the last point of the set before was never turned
+WIDER = (0.6, 0.7, 0.85, 1.0, 1.15, 1.3, 1.5, 1.75)      # sizes tried for a row of numbers found or marked roughly
 TURNED = 6.0                           # cost of the numbers changing places at the change of ends in the deciding set
 
 
@@ -116,13 +117,24 @@ def read_frames(video: Path, quad, size: tuple[int, int]):
     return a[:n * ow * oh * 3].reshape(n, oh, ow, 3), (q - lo) * (ow / w, oh / h)
 
 
+def plain(frames, kind: Kind):
+    """[frame][y][x]: how colourful or how white each pixel is. patches() is much
+    faster with a few of these, in memory they lie as it needs them: [y][x][frame]."""
+    low = frames.min(3)
+    return (low if kind.white else frames.max(3) - low).transpose(1, 2, 0).astype(np.float32, order="C").transpose(2, 0, 1)
+
+
 def patches(frames, quad, side: int, kind: Kind, shifts=SHIFTS):
-    """[frame][shift][pixels]: how colourful or how white each pixel of one number is."""
+    """[frame][shift][pixels]: how colourful or how white each pixel of one number is. frames: colour pictures or plain() ones."""
     u, v = np.meshgrid(np.linspace(-MARGIN, 1 + MARGIN, TW), np.linspace(-MARGIN, 1 + MARGIN, TH))
     u = u * kind.card + (1 - kind.card if side else 0)
     g = sum(c[..., None] * quad[i] for i, c in enumerate(((1 - u) * (1 - v), u * (1 - v), u * v, (1 - u) * v)))
     step = np.linalg.norm(quad[1] - quad[0]) * kind.card / 16
     n, h, w = frames.shape[:3]
+    if frames.ndim == 3:
+        import cv2
+        x, y = (np.clip(g[..., i].ravel() + np.array(shifts)[:, i, None] * step, 0, m - 1.001).astype(np.float32) for i, m in enumerate((w, h)))
+        return norm(cv2.remap(frames.transpose(1, 2, 0), x, y, cv2.INTER_LINEAR).reshape(len(shifts), TW * TH, n).transpose(2, 0, 1))
     flat = frames.reshape(n, h * w, 3)
     out = np.empty((n, len(shifts), TW * TH), np.float32)
 
@@ -143,7 +155,7 @@ def patches(frames, quad, side: int, kind: Kind, shifts=SHIFTS):
     return out
 
 
-def refine(frames, quad, drawn, kind: Kind):
+def refine(frames, quad, drawn, kind: Kind, steps=(2, 1, 0.5)):
     """Corners are clicked by hand: move them until the numbers look most
     like drawn digits in the frames where they can be seen."""
     some = frames[::max(1, len(frames) // 150)]
@@ -156,7 +168,7 @@ def refine(frames, quad, drawn, kind: Kind):
     moves = [np.eye(8)[i].reshape(4, 2) for i in range(8)]
     moves += [np.tile(m, (4, 1)) for m in ([[1, 0]], [[0, 1]])]                   # the whole row
     top = quality(quad)
-    for step in (2, 1, 0.5):
+    for step in steps:
         for _ in range(3):
             before = top
             for m in moves:
@@ -232,12 +244,14 @@ def decode(sim, need: float, finals, several: bool = False):
     stay = np.zeros((n, k, k), bool)                 # or the score was there for longer
     ends = np.array([[0.0 if finished(a, b) and (max(a, b) == 11 or abs(a - b) == 2) else NOT_SHOWN if left_out(a, b) else np.inf
                       for b in range(k)] for a in range(k)])
+    ended = np.array([[finished(a, b) for b in range(k)] for a in range(k)])       # no more points then
     before = np.zeros(n, int)                        # the last score of the set before, if a set begins here
     for i in range(n):
         new = np.full_like(v, none)
         if i:                                        # the first picture shows 0:0
             left, right = new[0].copy(), new[0].copy()
-            left[1:], right[:, 1:] = v[-1][:-1] - step, v[-1][:, :-1] - step
+            on = np.where(ended, none, v[-1]) - step
+            left[1:], right[:, 1:] = on[:-1], on[:, :-1]
             back[i] = np.where(left >= right, 1, 2)
             new[0] = np.maximum(left, right)
             if several:
@@ -299,11 +313,12 @@ def settle(pics, quad, kind: Kind) -> tuple[float, Kind, np.ndarray]:
         return changing(pics, list(pool.map(lambda n: suiting(pics, quad + n * step, [kind])[0], (0, -1, 1))))
 
 
-def changing(pics, tries):
+def changing(pics, tries, near: float = 0.1):
     """Of what looks like numbers the pair that both change the most: these are
-    the points, sets hardly ever change. tries: see suiting(), the first one wins a tie."""
+    the points, sets hardly ever change. tries: see suiting(), the first one wins a tie.
+    near: how much less one may look like numbers than the best one."""
     top = max(t[0] for t in tries)
-    return max((t for t in tries if t[0] > top - 0.1), key=lambda t: min(numbers_seen(pics, t[2], t[1])))
+    return max((t for t in tries if t[0] > top - near), key=lambda t: min(numbers_seen(pics, t[2], t[1])))
 
 
 class Look(NamedTuple):
@@ -406,10 +421,11 @@ def some_frames(video: Path, size: tuple[int, int], duration: float, frames: int
     return a[:n * w * h * 3].reshape(n, h, w, 3)
 
 
-def find_places(pictures, heights=(20, 26, 34, 44), apart: float = 40, kinds=KINDS) -> list[tuple[float, list, Kind]]:
+def find_places(pictures, heights=(20, 26, 34, 44), apart: float = 40, kinds=KINDS, thin=(1, 0.7)) -> list[tuple[float, list, Kind]]:
     """Places where two numbers stand side by side and change during the
     video: (score, corners in 0..1, kind), best first. A wall may look like one
-    digit all the time, but only a scoreboard shows many different ones."""
+    digit all the time, but only a scoreboard shows many different ones.
+    thin: how narrow the numbers may be, less than 1 on a board seen from the side."""
     import cv2
     h, w = pictures.shape[1:3]
     size, seen = (w, h), {white: [] for white in {k.white for k in kinds}}
@@ -420,10 +436,10 @@ def find_places(pictures, heights=(20, 26, 34, 44), apart: float = 40, kinds=KIN
     dh, full = 12, 1 + 2 * MARGIN                        # height of a digit in the shrunken pictures
 
     def search(job):
-        kind, height, shear = job
+        kind, height, shear, narrow = job
         drawn = templates(kind)[:10, -1 if kind.square else 0].reshape(10, TH, TW)
         drawn = (drawn - drawn.min((1, 2), keepdims=True)).astype(np.float32)
-        dw, wide = round(dh * kind.slim), (1 - kind.card) / kind.card      # distance of the numbers in digit widths
+        dw, wide = max(4, round(dh * kind.slim * narrow)), (1 - kind.card) / kind.card      # distance of the numbers in digit widths
         f = dh / height
         pics = []
         for c in seen[kind.white]:
@@ -468,49 +484,91 @@ def find_places(pictures, heights=(20, 26, 34, 44), apart: float = 40, kinds=KIN
     cv2.setNumThreads(1)
     try:
         with ThreadPoolExecutor(min(6, os.cpu_count() or 2)) as pool:
-            jobs = [(kind, height, shear) for kind in kinds for height in heights for shear in (-0.35, 0, 0.35)]
+            jobs = [(kind, height, shear, narrow) for kind in kinds for height in heights for shear in (-0.35, 0, 0.35) for narrow in thin]
             found = sorted((c for cs in pool.map(search, jobs) for c in cs), key=lambda c: -c[0])
     finally:
         cv2.setNumThreads(threads)
     best: list[tuple[float, list, Kind]] = []
-    for score, quad, kind in found:                            # one per place
+    for score, quad, kind in found:                            # one per place and kind: the sets may stand between the points
         mid = np.mean(quad, 0) * size
-        if all(np.linalg.norm(mid - np.mean(q, 0) * size) > apart for _, q, _ in best):
+        if all(k != kind or np.linalg.norm(mid - np.mean(q, 0) * size) > apart for _, q, k in best):
             best.append((score, quad, kind))
     return best
 
 
-def fit_size(video: Path, quad, size: tuple[int, int], kind: Kind) -> list:
-    """The search knows the place well but the size only roughly: try other
-    sizes of the marked row and keep the one that looks most like digits."""
-    quad = np.array(quad, float)
-    wide = np.clip(quad.mean(0) + (quad - quad.mean(0)) * 1.5, 0, 1)
-    frames, box = read_frames(video, wide, size)
-    # corners of the quad in the pictures read (box holds those of the wider one)
-    scale = np.linalg.norm(box[1] - box[0]) / max(1e-6, np.linalg.norm((wide[1] - wide[0]) * size))
-    best = best_size(frames, box[0] + (quad - wide[0]) * size * scale, kind)
-    return np.clip(wide[0] + (best - box[0]) / scale / size, 0, 1).tolist()
-
-
-def best_size(frames, q, kind: Kind):
-    """fit_size() in pictures: corners in pixels."""
-    flat = templates(kind).reshape(-1, TW * TH)
+def best_size(frames, q, kind: Kind, quick: bool = False) -> tuple[float, Kind, np.ndarray]:
+    """The place is known, but the size of the numbers only roughly, and on a
+    board seen from the side they are narrower. Half a digit looks like
+    another one, so the wrong size may fit almost as well: several are fitted
+    closely, then the likeness counts and how much the numbers change. Corners
+    in pixels, returns the same as suiting(). quick: only good enough to tell
+    a scoreboard from something else."""
+    drawn = templates(kind)
+    flat = drawn.reshape(-1, TW * TH)
     some = frames[::max(1, len(frames) // 60)]
+    few, some = plain(some[::2], kind), plain(some, kind)
     shifts = [(dx, dy) for dx in (-8, -4, 0, 4, 8) for dy in (-4, 0, 4)]
     mid, across, down = q.mean(0), (q[1] - q[0] + q[2] - q[3]) / 4, (q[3] - q[0] + q[2] - q[1]) / 4
     tries = []
-    for wx in (0.85, 1.0, 1.15, 1.3, 1.45):
+    for i, wx in enumerate(WIDER):
         go_on()
-        for wy in (0.85, 1.0, 1.15, 1.3, 1.45):
-            if not 0.8 < wx / wy < 1.25:
+        for j, wy in enumerate(WIDER):
+            if not 0.45 < wx / wy < 1.25:
                 continue
             a, d = across * wx, down * wy
             c = np.array([mid - a - d, mid + a - d, mid + a + d, mid - a + d])
-            fit = sum((patches(some, c, s, kind, shifts) @ flat.T).max(2) for s in (0, 1)) / 2     # [frame][shift]
-            score = np.sort(fit, 0)[len(some) // 2:].mean(0)
+            fit = sum((patches(few, c, s, kind, shifts) @ flat.T).max(2) for s in (0, 1)) / 2     # [frame][shift]
+            score = np.sort(fit, 0)[len(fit) // 2:].mean(0)
             k = int(score.argmax())
-            tries.append((float(score[k]), c + np.array(shifts[k]) * np.linalg.norm(c[1] - c[0]) * kind.card / 16))
-    return max(tries, key=lambda t: t[0])[1]
+            tries.append((float(score[k]), i, j, c + np.array(shifts[k]) * np.linalg.norm(c[1] - c[0]) * kind.card / 16))
+    sizes: list[tuple] = []
+    for t in sorted(tries, key=lambda t: -t[0]):         # not next to each other
+        if len(sizes) < (3 if quick else 5) and all(max(abs(t[1] - b[1]), abs(t[2] - b[2])) > 1 for b in sizes):
+            sizes.append(t)
+
+    def fitted(q, steps):
+        go_on()
+        q = refine(some, q, drawn, kind, steps)
+        return likeness(compare([patches(some, q, s, kind) for s in (0, 1)], [drawn, drawn])), kind, q
+    starts = [q for t in sizes for q in ((t[3],) if quick else (t[3], nudge(few, t[3], drawn, kind)))]
+    found = sorted((fitted(q, (2,)) for q in starts), key=lambda t: -t[0])
+    return changing(some, found if quick else [fitted(t[2], (1, 0.5)) for t in found[:3]], 0.05)
+
+
+def scoreboards(pictures, places) -> list[tuple[Kind, list, list]]:
+    """Those of find_places() where both numbers change, the most first:
+    (kind, corners as found, corners fitted), in 0..1."""
+    size = np.array([pictures.shape[2], pictures.shape[1]])
+
+    def fit(place):
+        _, quad, kind = place
+        q = np.array(quad) * size
+        more = np.ptp(q, 0) + 10
+        lo, hi = np.maximum(0, q.min(0) - more).astype(int), np.minimum(size, q.max(0) + more).astype(int)
+        cut = pictures[:, lo[1]:hi[1], lo[0]:hi[0]]
+        like, _, q = best_size(cut, q - lo, kind, True)
+        seen = numbers_seen(cut, q, kind)
+        return min(seen) if sum(seen) >= 6 else 0, like, kind, quad, ((q + lo) / size).tolist()
+    found: list[tuple] = []
+    with ThreadPoolExecutor(min(6, os.cpu_count() or 2)) as pool:
+        for i in range(0, len(places), 6):
+            found += [f for f in pool.map(fit, places[i:i + 6]) if f[0]]
+            if any(f[0] >= 6 and f[1] > LIKE for f in found):            # clear
+                break
+    return [f[2:] for f in sorted(found, key=lambda f: (-f[0], -f[1]))]
+
+
+def fit_size(video: Path, quads, size: tuple[int, int], kind: Kind) -> list:
+    """best_size() with many more pictures of the place, from several first guesses."""
+    quads = np.array(quads, float)
+    lo, hi = quads.min((0, 1)), quads.max((0, 1))
+    more = (hi - lo) * 0.5
+    wide = np.clip([lo - more, [hi[0] + more[0], lo[1] - more[1]], hi + more, [lo[0] - more[0], hi[1] + more[1]]], 0, 1)
+    frames, box = read_frames(video, wide, size)
+    scale = np.linalg.norm(box[1] - box[0]) / np.linalg.norm((wide[1] - wide[0]) * size)
+    some = frames[::max(1, len(frames) // 60)]
+    best = changing(some, [best_size(some, box[0] + (q - wide[0]) * size * scale, kind) for q in quads], 0.05)[2]
+    return np.clip(wide[0] + (best - box[0]) / scale / size, 0, 1).tolist()
 
 
 def likeness(sims) -> float:
@@ -524,16 +582,18 @@ def locate(video: Path, quad, size: tuple[int, int], duration: float) -> tuple[l
     board, and then something else in it may be taken for a number. Returns
     the corners and what kinds of board it may be."""
     q = np.array(quad, float) * size
-    lo = np.maximum(0, np.floor(q.min(0) - 0.15 * np.ptp(q, 0) - 4)).astype(int)
-    hi = np.minimum(size, np.ceil(q.max(0) + 0.15 * np.ptp(q, 0) + 4)).astype(int)
     tall = np.linalg.norm(q[3] - q[0] + q[2] - q[1]) / 2
+    more = np.maximum(0.15 * np.ptp(q, 0), 0.6 * tall) + 4     # the mark may also be too small
+    lo = np.maximum(0, np.floor(q.min(0) - more)).astype(int)
+    hi = np.minimum(size, np.ceil(q.max(0) + more)).astype(int)
     f = min(1.0, 80 / max(1.0, tall))
     w, h = (max(8, round(x * f)) for x in (hi - lo).tolist())
     pics = some_frames(video, (w, h), duration, 150, "crop={}:{}:{}:{}:exact=1,".format(*(hi - lo), *lo))
     marked = suiting(pics, (q - lo) * f, ANY)[0]
-    places = find_places(pics, [tall * f * x for x in (0.4, 0.5, 0.63, 0.8, 1.0)], tall * f / 3)[:4]
+    places = find_places(pics, [tall * f * x for x in (0.4, 0.5, 0.63, 0.8, 1.0)], tall * f / 3)[:6]
     with ThreadPoolExecutor(4) as pool:
-        tries = list(pool.map(lambda p: suiting(pics, best_size(pics, np.array(p[1]) * (w, h), p[2]), [p[2]])[0], places))
+        near = [(marked[2], marked[1])] + [(np.array(p[1]) * (w, h), p[2]) for p in places]
+        tries = list(pool.map(lambda p: best_size(pics, *p), near))
     best = changing(pics, [marked, *tries])
     if best is marked:                                   # marked well
         return quad, ANY
@@ -562,11 +622,12 @@ def split(points) -> list[list[list]]:
 def side_of(final, results) -> str | None:
     """Which player has the left number, judged by the reported set results.
     The report may be wrong, so the nearest one counts, if it is close and
-    clearly nearer than with the players the other way round."""
+    clearly nearer than with the players the other way round. The page does the same (whoLeft)."""
     a, b = final
     top = min((abs(a - x) + abs(b - y) for x, y in results), default=99)
     bottom = min((abs(a - y) + abs(b - x) for x, y in results), default=99)
-    if top == bottom or min(top, bottom) > 3 or (min(top, bottom) and len(results) > 1):
+    near, clear = min(top, bottom), abs(top - bottom)
+    if not clear or near > 5 or (near > 3 and clear < 5) or (near and len(results) > 1 and (near > 3 or clear < 4)):
         return None
     return "top" if top < bottom else "bottom"
 
@@ -580,8 +641,9 @@ def misfit(res: dict, results) -> int:
     """How far what was read is from the reported results, 0 if there are none."""
     if res["sets"] == 1 or not results:
         return far(res["final"], results)
-    read = [s[-1][2:4] for s in split(res["points"])]
-    return max(far(a, [b]) for a, b in zip(read, results)) if len(read) == len(results) else 99
+    read = [s[-1][2:4] if s else (0, 0) for s in split(res["points"])]
+    n = len(read)                                        # the video may hold only some of the sets of the match, one after the other
+    return min((max(far(a, [b]) for a, b in zip(read, results[i:])) for i in range(len(results) - n + 1)), default=99)
 
 
 def plausible(res: dict, visible: float = 0.25) -> bool:
@@ -608,7 +670,7 @@ def try_board(video: Path, quad, size: tuple[int, int], finals=(), visible: floa
         return {"quad": quad, **res}
     a, b = res["final"]
     more = [f for x, y in finals for f in ((x, y), (y, x)) if f[0] >= a and f[1] >= b]     # never fewer points
-    if more and (a, b) not in more:
+    if more and (len(finals) == 1 or not finished(a, b)):       # a set that is over may look like another one of the match
         known = read_board(video, quad, size, more, both=False, kinds=[res["kind"]])
         if plausible(known, visible) and res["score"] - known["score"] <= TRUST:
             res = known
@@ -633,11 +695,9 @@ def find_board(video: Path, size: tuple[int, int], duration: float, finals=(), s
     """Search the whole picture for a scoreboard and read it. A place that
     does not fit the reported result is only taken if no other one does."""
     other = None
-    pics = some_frames(video, size, duration, 22)
-    for score, quad, kind in find_places(pics)[:3]:
-        if score < 0.5:
-            break
-        quad = settle(pics, np.array(fit_size(video, quad, size, kind)) * size, kind)[2]
+    pics = some_frames(video, size, duration, 45)
+    for kind, *quads in scoreboards(pics, find_places(pics[::3])[:20])[:3]:
+        quad = settle(pics, np.array(fit_size(video, quads, size, kind)) * size, kind)[2]
         if sum(numbers_seen(pics, quad, kind)) < 7:      # boards: 10 and more, other things: up to 6
             continue
         if res := try_board(video, np.clip(quad / size, 0, 1).tolist(), size, finals, several=several, kinds=[kind]):

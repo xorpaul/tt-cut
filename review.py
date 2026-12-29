@@ -155,7 +155,7 @@ class Proxies:
             self.proc.wait()
 
 
-BOARD_VERSION = 6              # 5: only coloured digits with the sets between them could be read
+BOARD_VERSION = 7              # 6: a board seen from the side was read from the upper half of its digits
 
 
 def board_path(video: Path) -> Path:
@@ -901,8 +901,10 @@ const busy=w=>w.board&&w.board.status&&!w.board.status.startsWith("nicht");
 function whoLeft(){const b=W().board,box=$("who");box.replaceChildren();if(!b||!b.points||b.sets>1)return;const[x,y]=b.final,s=new Set(),Q=W().results;
   // like side_of() in board.py: the reported result may be wrong, the nearest one counts
   const dist=(p,q)=>Math.min(99,...Q.map(r=>Math.abs(r[0]-p)+Math.abs(r[1]-q))),dt=dist(x,y),db=dist(y,x),near=Math.min(dt,db);
-  if(dt!==db&&near<=3&&(!near||Q.length===1))s.add(dt<db?"top":"bottom");
+  const clear=Math.abs(dt-db);
+  if(clear&&near<=5&&!(near>3&&clear<5)&&!(near&&Q.length>1&&(near>3||clear<4)))s.add(dt<db?"top":"bottom");
   if(Q.length===1&&near){const e=document.createElement("div");e.textContent="Achtung: Im Spielbericht steht "+Q[0][0]+":"+Q[0][1]+", ins Video kommt der Stand der Tafel.";box.append(e)}
+  if(Q.length>1&&near&&s.size){const e=document.createElement("div");e.textContent="Achtung: Laut Spielbericht endet kein Satz "+x+":"+y+", ins Video kommt der Stand der Tafel.";box.append(e)}
   const auto=!b.left&&s.size===1?[...s][0]:null,now=b.left||auto;
   if(auto){box.append("Links steht: "+W().names[auto==="top"?0:1]);return}
   box.append("Wer steht links auf der Tafel?");["top","bottom"].forEach((k,i)=>{const e=document.createElement("button");e.textContent=(now===k?"✓ ":"")+W().names[i];

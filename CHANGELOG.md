@@ -105,6 +105,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Scoreboard in the hall: a board that stands at an angle to the camera was read from the upper half of its digits, because the search only knew numbers of their full width (two sets of 9:11 and 11:9 became three sets with 17 of 71 scores right, and the board was left out). The search and a mark set by hand now try several sizes and narrower numbers, fit the best ones closely and take the place where both numbers change the most. A mark may be much too small or too large. Boards read before are read again.
+- Scoreboard in the hall: a set that was over could get one more point if another set of the match ended like that (11:4 became 11:5).
+- Scoreboard in the hall: a video with some of the sets of a match, not one and not all, never matched the reported results, so the whole picture was searched again after every reading.
+- Score on the burnt-in scoreboard: a set read from the board in the hall was estimated all the same (with `--guess-points`) when one rally was missing or too many, or when the reported result was a little different so that the player on the left was not clear. Now the board counts, and the log names the differences.
 - Scoreboard in the hall: a board with white digits, or with the sets outside, was read wrongly (a doubles with 11:6, 9:11, 11:6 became 4:11 and 4:1) and the wrong score was accepted. Boards read by an older version are read again.
 - Scoreboard in the hall: turning the cards back after a set could add a point that was never played. A place where only one of the two numbers changes (a set next to the points) or where the numbers go up faster than anyone can play is refused.
 - Review: very rarely the score was not worked out at the start ("partially initialized module 'typing'"), because two threads loaded their modules at the same moment.

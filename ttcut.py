@@ -1740,14 +1740,41 @@ def board_left(board: dict, results) -> str | None:
     return side_of(board["final"], results)
 
 
+def paired_with_board(plan: SetPlan, board: dict, left: str) -> tuple[SetPlan, str, int] | None:
+    """The only set of a video as the scoreboard showed it, if not every
+    point has its rally: the plan with one rally per point, the points (T/B)
+    and how many rallies and points are left over. None if they do not
+    belong together. A point without a rally comes together with the one
+    before, a rally without a point (a let) does not count."""
+    from board import split
+    from points import board_fits
+    fits, off, at, points = board_fits(board, plan.rallies)
+    if not fits or not at or len(split(board["points"])) != 1:
+        return None
+    rally = {j: plan.rallies[i] for i, j in at.items()}
+    seq, rallies, last, turned = "", [], plan.rallies[min(at)][0], False
+    x = y = j = 0
+    for p in split(board["points"])[0]:
+        if x + y == p[2] + p[3]:                     # the numbers changed places in the deciding set
+            turned = not turned
+            continue
+        a, b = (p[3], p[2]) if turned else (p[2], p[3])
+        seq += "T" if (a > x) == (left == "top") else "B"
+        start, last = rally.get(j, (last, last))
+        rallies.append((start, last))
+        x, y, j = a, b, j + 1
+    return SetPlan(plan.video, plan.segments, rallies), seq, off
+
+
 OLD_BOARD = "Tafel mit einer älteren Version gelesen"
 
 
-def points_from_boards(plans: list[SetPlan], expected: list[tuple[int, int]]) -> tuple[list[str], list[str]]:
+def points_from_boards(plans: list[SetPlan], expected: list[tuple[int, int]]) -> tuple[list[str], list[str], dict[int, tuple]]:
     """The point sequence (T/B) of every set as read from the scoreboard in
-    the hall, and what is missing for it."""
+    the hall, what is missing for it, and {number of the set:
+    paired_with_board()} where only the number of rallies is another one."""
     from review import BOARD_VERSION, board_path
-    seqs, problems = [], []
+    seqs, problems, paired = [], [], {}
     for n, plan in enumerate(plans, 1):
         name = f"Satz {n} ({plan.video.name})"
         seqs.append("")
@@ -1775,12 +1802,14 @@ def points_from_boards(plans: list[SetPlan], expected: list[tuple[int, int]]) ->
         elif len(pts) != len(plan.rallies):
             problems.append(f"{name}: {len(plan.rallies)} Ballwechsel, aber {len(pts)} Punkte auf der Tafel. "
                             "Die Abweichungen stehen in „Schnitt prüfen…“ unter „Stellen zum Anschauen“")
+            if found := paired_with_board(plan, board, left):
+                paired[n] = found
         else:
             was = 0
             for p in pts:
                 seqs[-1] += "T" if (p[2] > was) == (left == "top") else "B"
                 was = p[2]
-    return seqs, problems
+    return seqs, problems, paired
 
 
 def guess_points(plans: list[SetPlan], p: Params, zones: dict, reviewed: set[Path], expected, best_of: int,
@@ -2837,7 +2866,7 @@ def cut_or_run(args, default_csv) -> None:
         check_expected([len(sp.rallies) for sp in plans], expected)
     sets = g = None
     if match and not match.sets:                 # no points given: from the scoreboard in the hall
-        sets, problems = points_from_boards(plans, expected)
+        sets, problems, paired = points_from_boards(plans, expected)
 
         def from_board(n: int, seq: str, count: int) -> None:
             t, b = seq.count("T"), seq.count("B")
@@ -2866,6 +2895,11 @@ def cut_or_run(args, default_csv) -> None:
             several = {v for v in several if told.get(str(v), {}).get("used")}
             if g["sets"] and (args.guess_points or all(pl.video in several for pl, q in zip(plans, sets) if not q)):
                 read = {pl.video: (pl, q) for pl, q in zip(plans, sets) if q}    # a scoreboard that was read counts
+                for n, (pl, q, off) in paired.items():
+                    read[pl.video] = pl, q
+                    from_board(n, q, len(sets))
+                    print(f"Satz {n}: {off} Abweichung(en) zwischen Tafel und Ballwechseln, sie stehen in „Schnitt prüfen…“ "
+                          "unter „Stellen zum Anschauen“", file=sys.stderr)
                 guessed = plans_from_guess(plans, g, p, reviewed)
                 sets = [read[pl.video][1] if pl.video in read else q["seq"] for pl, q in zip(guessed, g["sets"])]
                 plans = [read[pl.video][0] if pl.video in read else pl for pl in guessed]
